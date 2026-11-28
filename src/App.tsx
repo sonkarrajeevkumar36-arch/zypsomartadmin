@@ -69,13 +69,15 @@ import {
   Store,
   ShoppingBag,
   Eye,
-  Menu
+  EyeOff,
+  BarChart3
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import appLogo from "./assets/images/logo.png";
 import { auth, db } from "./firebase";
 import { Order, Product, Category } from "./types";
 import { InvoiceModal } from "./components/InvoiceModal";
+import { AnalyticsView } from "./components/AnalyticsView";
 import { alarmAudio } from "./utils/alarmAudio";
 import {
   registerDeviceForNotifications,
@@ -171,6 +173,7 @@ export const isReturnOrder = (order: Order): boolean => {
 
 // 12-Hour PIN Security Verification Configuration
 const PIN_VERIFICATION_DURATION = 12 * 60 * 60 * 1000; // 12 hours in milliseconds
+const inMemoryPinVerifiedMap: Record<string, number> = {};
 
 function getPinVerificationKey(userId: string): string {
   return `zypsomart_pin_verified_${userId}`;
@@ -180,22 +183,34 @@ function checkIsPinVerified(userId: string): boolean {
   if (typeof window === "undefined" || !userId) return false;
   try {
     const raw = localStorage.getItem(getPinVerificationKey(userId));
-    if (!raw) return false;
-    const data = JSON.parse(raw);
-    if (!data || typeof data.verifiedAt !== "number") return false;
-    const elapsed = Date.now() - data.verifiedAt;
-    return elapsed >= 0 && elapsed < PIN_VERIFICATION_DURATION;
+    if (raw) {
+      const data = JSON.parse(raw);
+      if (data && typeof data.verifiedAt === "number") {
+        const elapsed = Date.now() - data.verifiedAt;
+        if (elapsed >= 0 && elapsed < PIN_VERIFICATION_DURATION) {
+          return true;
+        }
+      }
+    }
   } catch {
-    return false;
+    // Fallback to in-memory map if localStorage is restricted (e.g. third-party iframe)
   }
+  const memVerifiedAt = inMemoryPinVerifiedMap[userId];
+  if (typeof memVerifiedAt === "number") {
+    const elapsed = Date.now() - memVerifiedAt;
+    return elapsed >= 0 && elapsed < PIN_VERIFICATION_DURATION;
+  }
+  return false;
 }
 
 function savePinVerification(userId: string): void {
   if (typeof window === "undefined" || !userId) return;
+  const now = Date.now();
+  inMemoryPinVerifiedMap[userId] = now;
   try {
     const record = {
-      verifiedAt: Date.now(),
-      vToken: btoa(`${userId}:${Date.now()}`)
+      verifiedAt: now,
+      vToken: btoa(`${userId}:${now}`)
     };
     localStorage.setItem(getPinVerificationKey(userId), JSON.stringify(record));
   } catch (e) {
@@ -205,11 +220,16 @@ function savePinVerification(userId: string): void {
 
 function clearPinVerification(userId?: string): void {
   if (typeof window === "undefined") return;
+  if (userId) {
+    delete inMemoryPinVerifiedMap[userId];
+  } else {
+    Object.keys(inMemoryPinVerifiedMap).forEach((key) => delete inMemoryPinVerifiedMap[key]);
+  }
   try {
     if (userId) {
       localStorage.removeItem(getPinVerificationKey(userId));
     } else {
-      for (let i = 0; i < localStorage.length; i++) {
+      for (let i = localStorage.length - 1; i >= 0; i--) {
         const key = localStorage.key(i);
         if (key && key.startsWith("zypsomart_pin_verified_")) {
           localStorage.removeItem(key);
@@ -518,7 +538,7 @@ function AdminDashboard() {
     }
   });
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<"orders" | "products" | "offers">("orders");
+  const [activeTab, setActiveTab] = useState<"orders" | "products" | "offers" | "analytics">("orders");
   const [user, setUser] = useState<User | null>(null);
 
   // Scalable pagination limit for real-time orders (defaults to 100 recent orders)
@@ -528,8 +548,10 @@ function AdminDashboard() {
   const categoriesLastFetchedRef = useRef<number>(0);
 
   // Authentication states
+  const [authReady, setAuthReady] = useState(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [authError, setAuthError] = useState("");
   const [authLoading, setAuthLoading] = useState(false);
 
@@ -1155,24 +1177,16 @@ function AdminDashboard() {
     e.currentTarget.src = FALLBACK_IMAGE;
   };
 
-  // Auth state subscriber and data loaders (Optimized: No static continuous listeners, no 10s timer)
+  // Auth state subscriber (mounted once so pagination changes don't re-subscribe auth)
   useEffect(() => {
-    let unsubsOrders: any = null;
-
     const authUnsub = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
-      if (unsubsOrders) {
-        unsubsOrders();
-        unsubsOrders = null;
-      }
+      setAuthReady(true);
 
       if (currentUser) {
         const isVerified = checkIsPinVerified(currentUser.uid);
         setIsPinVerified(isVerified);
-        unsubsOrders = startOrdersSync();
-        // Read products & categories once (cached in memory & localStorage)
-        fetchProducts(false);
-        fetchCategories(false);
+        setAuthError("");
       } else {
         setIsPinVerified(false);
         setLoading(false);
@@ -1181,10 +1195,31 @@ function AdminDashboard() {
 
     return () => {
       authUnsub();
-      if (unsubsOrders) unsubsOrders();
-      if (unsubscribeOrders.current) unsubscribeOrders.current();
     };
-  }, [orderLimit]);
+  }, []);
+
+  // Orders & Catalog synchronization tied to authenticated user and orderLimit
+  useEffect(() => {
+    if (!user) {
+      if (unsubscribeOrders.current) {
+        unsubscribeOrders.current();
+        unsubscribeOrders.current = null;
+      }
+      return;
+    }
+
+    const unsubOrders = startOrdersSync();
+    fetchProducts(false);
+    fetchCategories(false);
+
+    return () => {
+      if (unsubOrders) unsubOrders();
+      if (unsubscribeOrders.current) {
+        unsubscribeOrders.current();
+        unsubscribeOrders.current = null;
+      }
+    };
+  }, [user?.uid, orderLimit]);
 
   // On-demand data loading: when switching to Products or Offers tab, verify freshness
   useEffect(() => {
@@ -1463,6 +1498,15 @@ function AdminDashboard() {
               return;
             }
 
+            if (error.code === "permission-denied") {
+              setSyncStatus("failed");
+              setBannerError(
+                `Firestore permission denied for "${auth.currentUser?.email || "this account"}". Please sign in with an authorized admin account.`
+              );
+              setLoading(false);
+              return;
+            }
+
             fallbackFetch(targetQuery);
 
             if (reconnectAttempts.current < 5) {
@@ -1496,13 +1540,69 @@ function AdminDashboard() {
     };
   };
 
-  // Sign In with Email and Password (with auto-create fallback for demo admin)
-  const handleEmailSignIn = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const formatFirebaseAuthError = (err: any, fallback: string): string => {
+    const code = err?.code || "";
+    const msg = String(err?.message || "");
+    if (code === "auth/invalid-email" || msg.includes("invalid-email")) {
+      return "Please enter a valid email address.";
+    }
+    if (code === "auth/weak-password" || msg.includes("weak-password")) {
+      return "Password must be at least 6 characters long.";
+    }
+    if (code === "auth/email-already-in-use" || msg.includes("email-already-in-use")) {
+      return "Incorrect password for this email, or this account uses Google Sign-In. Please check your password or use Demo Admin.";
+    }
+    if (code === "auth/wrong-password" || code === "auth/invalid-credential" || msg.includes("invalid-credential")) {
+      return "Invalid email or password. Please double-check your credentials and try again.";
+    }
+    if (code === "auth/user-not-found" || msg.includes("user-not-found")) {
+      return "No account found with this email address.";
+    }
+    if (code === "auth/too-many-requests" || msg.includes("too-many-requests")) {
+      return "Too many login attempts. Please wait a minute and try again.";
+    }
+    if (code === "auth/network-request-failed" || msg.includes("network-request-failed")) {
+      return "Network error while signing in. Please check your internet connection.";
+    }
+    if (code === "auth/user-disabled") {
+      return "This account has been disabled. Please contact your administrator.";
+    }
+    if (code === "auth/operation-not-allowed") {
+      return "This sign-in method is not enabled in Firebase Authentication.";
+    }
+    if (code === "auth/unauthorized-domain" || msg.includes("unauthorized-domain")) {
+      const host = typeof window !== "undefined" ? window.location.hostname : "this domain";
+      return `Google Sign-In is blocked on "${host}" because it is not listed in Firebase Authorized Domains. Add "${host}" in Firebase Console → Authentication → Settings → Authorized domains, or sign in with Email & Password / Demo Admin below.`;
+    }
+    if (code === "auth/popup-blocked") {
+      return "Sign-in popup was blocked by your browser. Please allow popups or sign in with Email & Password below.";
+    }
+    if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") {
+      return "Google sign-in popup was closed before finishing. Please try again or use Email & Password.";
+    }
+    return msg || fallback;
+  };
+
+  // Sign In with Email and Password (with auto-create fallback for new accounts)
+  const performEmailSignIn = async (rawEmail: string, rawPassword: string) => {
+    const cleanEmail = rawEmail.trim();
+    if (!cleanEmail) {
+      setAuthError("Please enter your email address.");
+      return;
+    }
+    if (!rawPassword) {
+      setAuthError("Please enter your password.");
+      return;
+    }
+    if (rawPassword.length < 6) {
+      setAuthError("Password must be at least 6 characters long.");
+      return;
+    }
+
     setAuthLoading(true);
     setAuthError("");
     try {
-      await signInWithEmailAndPassword(auth, email, password);
+      await signInWithEmailAndPassword(auth, cleanEmail, rawPassword);
     } catch (err: any) {
       if (
         err?.code === "auth/user-not-found" ||
@@ -1511,16 +1611,29 @@ function AdminDashboard() {
         err?.message?.includes("invalid-credential")
       ) {
         try {
-          await createUserWithEmailAndPassword(auth, email, password);
+          await createUserWithEmailAndPassword(auth, cleanEmail, rawPassword);
           return;
         } catch (createErr: any) {
           console.warn("[Auth] Create account fallback notice:", createErr);
+          setAuthError(formatFirebaseAuthError(createErr, "Failed to sign in"));
+          return;
         }
       }
-      setAuthError(err.message || "Failed to sign in");
+      setAuthError(formatFirebaseAuthError(err, "Failed to sign in"));
     } finally {
       setAuthLoading(false);
     }
+  };
+
+  const handleEmailSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await performEmailSignIn(email, password);
+  };
+
+  const handleDemoAdminSignIn = async () => {
+    setEmail("admin@zypso.com");
+    setPassword("123456");
+    await performEmailSignIn("admin@zypso.com", "123456");
   };
 
   // Sign In with Google
@@ -1528,10 +1641,11 @@ function AdminDashboard() {
     setAuthLoading(true);
     setAuthError("");
     const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: "select_account" });
     try {
       await signInWithPopup(auth, provider);
     } catch (err: any) {
-      setAuthError(err.message || "Google sign in failed");
+      setAuthError(formatFirebaseAuthError(err, "Google sign in failed"));
     } finally {
       setAuthLoading(false);
     }
@@ -1605,8 +1719,12 @@ function AdminDashboard() {
     const orderIdParam = params.get("orderId");
     const tabParam = params.get("tab");
 
-    if (tabParam && ["orders", "products", "settings"].includes(tabParam)) {
-      setActiveTab(tabParam as any);
+    if (tabParam && ["orders", "products", "offers", "analytics", "settings"].includes(tabParam)) {
+      setActiveTab(
+        tabParam === "settings"
+          ? "orders"
+          : (tabParam as "orders" | "products" | "offers" | "analytics")
+      );
     }
 
     if (orderIdParam) {
@@ -2124,7 +2242,7 @@ function AdminDashboard() {
 
     const rawCat = (product.category || "").trim();
     const matched = categories.find(
-      (c) => c.name.trim().toLowerCase() === rawCat.toLowerCase()
+      (c) => (c.name || "").trim().toLowerCase() === rawCat.toLowerCase()
     );
     const resolvedCat = matched ? matched.name : rawCat || (categories[0]?.name || "fruits");
 
@@ -2323,9 +2441,9 @@ function AdminDashboard() {
 
         // Update categories list if custom category added
         setCategories((prev) => {
-          if (!prev.some((c) => c.name.toLowerCase() === resolvedCategory.toLowerCase())) {
+          if (!prev.some((c) => (c.name || "").toLowerCase() === resolvedCategory.toLowerCase())) {
             const updated = [...prev, { id: `cat_${Date.now()}`, name: resolvedCategory }].sort((a, b) =>
-              a.name.localeCompare(b.name)
+              (a.name || "").localeCompare(b.name || "")
             );
             try {
               localStorage.setItem("zypsomart_cached_categories_v2", JSON.stringify(updated));
@@ -2823,7 +2941,7 @@ function AdminDashboard() {
       // Category filter
       if (
         offerCategoryFilter !== "all" &&
-        p.category.toLowerCase() !== offerCategoryFilter.toLowerCase()
+        (p.category || "").toLowerCase() !== (offerCategoryFilter || "").toLowerCase()
       ) {
         return false;
       }
@@ -2931,6 +3049,25 @@ function AdminDashboard() {
     );
   };
 
+  // View: Initial Auth Hydration Splash
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
+        <div className="flex flex-col items-center gap-3">
+          <div className="w-16 h-16 bg-gradient-to-br from-emerald-50 via-amber-50 to-orange-50 rounded-2xl flex items-center justify-center p-2 border border-emerald-100 shadow-sm">
+            <img
+              src={appLogo}
+              alt="Zypso Mart"
+              className="w-full h-full object-contain"
+              referrerPolicy="no-referrer"
+            />
+          </div>
+          <RefreshCcw className="animate-spin text-emerald-600" size={22} />
+        </div>
+      </div>
+    );
+  }
+
   // View: Unauthenticated Sign In Screen
   if (!user) {
     return (
@@ -2956,8 +3093,12 @@ function AdminDashboard() {
               </label>
               <input
                 type="email"
+                autoComplete="email"
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  if (authError) setAuthError("");
+                }}
                 className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 focus:border-transparent outline-none transition-all"
                 placeholder="admin@zypso.com"
                 required
@@ -2967,18 +3108,32 @@ function AdminDashboard() {
               <label className="block text-sm font-medium text-slate-700 mb-1">
                 Password
               </label>
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 focus:border-transparent outline-none transition-all"
-                placeholder="••••••••"
-                required
-              />
+              <div className="relative">
+                <input
+                  type={showPassword ? "text" : "password"}
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (authError) setAuthError("");
+                  }}
+                  className="w-full px-4 py-3 pr-11 rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 focus:border-transparent outline-none transition-all"
+                  placeholder="••••••••"
+                  required
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-1 cursor-pointer"
+                >
+                  {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
+                </button>
+              </div>
             </div>
 
             {authError && (
-              <p className="text-red-500 text-sm bg-red-50 p-3 rounded-lg border border-red-100">
+              <p className="text-red-600 text-sm bg-red-50 p-3 rounded-lg border border-red-100 leading-relaxed">
                 {authError}
               </p>
             )}
@@ -3038,10 +3193,18 @@ function AdminDashboard() {
             <span>Sign Up / In with Google</span>
           </button>
 
-          <div className="mt-6 text-center">
+          <div className="mt-6 pt-5 border-t border-slate-100 text-center space-y-2.5">
             <p className="text-xs text-slate-400 uppercase tracking-widest font-semibold">
               Demo Account: admin@zypso.com / 123456
             </p>
+            <button
+              type="button"
+              onClick={handleDemoAdminSignIn}
+              disabled={authLoading}
+              className="w-full py-2.5 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 text-xs font-bold transition-colors cursor-pointer"
+            >
+              Quick Sign In with Demo Admin
+            </button>
           </div>
         </div>
       </div>
@@ -3217,6 +3380,20 @@ function AdminDashboard() {
           </button>
 
           <button
+            onClick={() => setActiveTab("analytics")}
+            className={`w-full flex items-center justify-between px-4 py-3 rounded-xl font-semibold transition-all cursor-pointer ${
+              activeTab === "analytics"
+                ? "bg-emerald-600 text-white shadow-md shadow-emerald-600/20"
+                : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+            }`}
+          >
+            <div className="flex items-center gap-3">
+              <BarChart3 size={19} />
+              <span>Analytics</span>
+            </div>
+          </button>
+
+          <button
             onClick={() => setShowAlarmSettingsModal(true)}
             className="w-full flex items-center justify-between px-4 py-3 rounded-xl font-semibold transition-all cursor-pointer text-slate-600 hover:bg-slate-50 hover:text-slate-900"
           >
@@ -3362,17 +3539,6 @@ function AdminDashboard() {
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
             <div className="flex items-center justify-between gap-2 sm:gap-2.5">
               <div className="flex items-center gap-2 sm:gap-3.5 min-w-0">
-                {/* Mobile Navigation Drawer Hamburger Button */}
-                <button
-                  type="button"
-                  onClick={() => setShowMobileDrawer(true)}
-                  className="md:hidden p-2 rounded-xl border border-slate-200 hover:bg-slate-100 text-slate-700 transition-colors cursor-pointer shrink-0 min-h-[40px] min-w-[40px] flex items-center justify-center active:scale-95"
-                  title="Open Admin Navigation Menu"
-                  aria-label="Open Admin Menu"
-                >
-                  <Menu size={20} />
-                </button>
-
                 <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-xl sm:rounded-2xl bg-gradient-to-br from-emerald-50 via-amber-50 to-orange-50 p-1 border border-emerald-100 shadow-sm flex items-center justify-center shrink-0 overflow-hidden group hover:scale-105 transition-transform">
                   <img
                     src={appLogo}
@@ -3385,13 +3551,21 @@ function AdminDashboard() {
                 </div>
                 <div className="min-w-0">
                   <h2 className="text-lg sm:text-2xl font-black text-slate-900 tracking-tight leading-tight truncate">
-                    {activeTab === "orders" ? "Orders" : activeTab === "offers" ? "Offers & Deals" : "Products"}
+                    {activeTab === "orders"
+                      ? "Orders"
+                      : activeTab === "offers"
+                      ? "Offers & Deals"
+                      : activeTab === "analytics"
+                      ? "Analytics"
+                      : "Products"}
                   </h2>
                   <p className="text-[11px] sm:text-xs text-slate-500 truncate">
                     {activeTab === "orders"
                       ? "Real-time order manager & updates"
                       : activeTab === "offers"
                       ? "Special discounts, promotional prices & flash deals"
+                      : activeTab === "analytics"
+                      ? "Daily revenue, top-selling products & order volume trends"
                       : "Inventory & stock availability"}
                   </p>
                 </div>
@@ -3445,6 +3619,8 @@ function AdminDashboard() {
                       ? "Search orders..."
                       : activeTab === "offers"
                       ? "Search offers or category..."
+                      : activeTab === "analytics"
+                      ? "Filter top-selling products..."
                       : "Search products..."
                   }
                   value={searchInput}
@@ -3464,10 +3640,18 @@ function AdminDashboard() {
               </div>
 
               <button
-                onClick={() => (activeTab === "orders" ? startOrdersSync() : fetchProducts(true))}
+                onClick={() =>
+                  activeTab === "orders" || activeTab === "analytics"
+                    ? startOrdersSync()
+                    : fetchProducts(true)
+                }
                 disabled={isLoadingProducts}
                 className="p-2 sm:p-2.5 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors shrink-0 cursor-pointer disabled:opacity-50"
-                title={activeTab === "orders" ? "Reconnect / Refresh Orders" : "Refresh Catalog & Offers"}
+                title={
+                  activeTab === "orders" || activeTab === "analytics"
+                    ? "Reconnect / Refresh Orders"
+                    : "Refresh Catalog & Offers"
+                }
               >
                 <RefreshCcw
                   size={17}
@@ -3677,7 +3861,7 @@ function AdminDashboard() {
                             {/* Include current category if not in categories list */}
                             {productForm.category &&
                               !categories.some(
-                                (c) => c.name.toLowerCase() === productForm.category.toLowerCase()
+                                (c) => (c.name || "").toLowerCase() === (productForm.category || "").toLowerCase()
                               ) && (
                                 <option value={productForm.category}>
                                   {productForm.category} (Current)
@@ -4948,6 +5132,22 @@ function AdminDashboard() {
                       )}
                     </button>
 
+                    <button
+                      onClick={() => {
+                        setActiveTab("analytics");
+                        setShowMobileDrawer(false);
+                      }}
+                      className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-bold text-xs transition-all cursor-pointer ${
+                        activeTab === "analytics"
+                          ? "bg-emerald-600 text-white shadow-md shadow-emerald-600/20"
+                          : "text-slate-700 hover:bg-slate-100"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <BarChart3 size={18} />
+                        <span>Analytics</span>
+                      </div>
+                    </button>
 
                     <button
                       onClick={() => {
@@ -5582,101 +5782,24 @@ function AdminDashboard() {
             <div className="space-y-6 pb-24">
               {/* Orders View */}
 
-              {/* Stat Cards - 3 Main Summary Statistics */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 sm:gap-4 lg:gap-5">
-                {/* CARD 1 — RECENT ORDERS */}
-                <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200/90 shadow-xs flex items-center justify-between hover:shadow-md transition-all duration-200 group min-h-[105px]">
-                  <div className="min-w-0 pr-3">
-                    <p className="text-[11px] sm:text-xs font-extrabold text-slate-500 uppercase tracking-wider mb-1 truncate">
-                      RECENT ORDERS (12H)
-                    </p>
-                    <h4 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight leading-none">
-                      {stats.recentOrders}
-                    </h4>
-                    <p className="text-[11px] text-slate-400 font-medium mt-1.5 truncate">
-                      Excludes cancelled orders
-                    </p>
-                  </div>
-                  <div className="w-12 h-12 sm:w-13 sm:h-13 bg-sky-50 rounded-2xl flex items-center justify-center text-sky-600 shrink-0 border border-sky-100/80 shadow-xs transition-transform duration-200 group-hover:scale-105">
-                    <ShoppingCart size={22} className="stroke-[2.5]" />
-                  </div>
-                </div>
-
-                {/* CARD 2 — TOTAL PRODUCTS */}
-                <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200/90 shadow-xs flex items-center justify-between hover:shadow-md transition-all duration-200 group min-h-[105px]">
-                  <div className="min-w-0 pr-3">
-                    <p className="text-[11px] sm:text-xs font-extrabold text-slate-500 uppercase tracking-wider mb-1 truncate">
-                      TOTAL PRODUCTS
-                    </p>
-                    <h4 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight leading-none">
-                      {stats.totalProducts}
-                    </h4>
-                    <p className="text-[11px] text-slate-400 font-medium mt-1.5 truncate">
-                      Active catalog inventory
-                    </p>
-                  </div>
-                  <div className="w-12 h-12 sm:w-13 sm:h-13 bg-amber-50 rounded-2xl flex items-center justify-center text-amber-600 shrink-0 border border-amber-100/80 shadow-xs transition-transform duration-200 group-hover:scale-105">
-                    <Package size={22} className="stroke-[2.5]" />
-                  </div>
-                </div>
-
-                {/* CARD 3 — REVENUE (12H) */}
-                <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200/90 shadow-xs flex items-center justify-between hover:shadow-md transition-all duration-200 group min-h-[105px]">
-                  <div className="min-w-0 pr-3">
-                    <p className="text-[11px] sm:text-xs font-extrabold text-slate-500 uppercase tracking-wider mb-1 truncate">
-                      REVENUE (12H)
-                    </p>
-                    <h4 className="text-2xl sm:text-3xl font-black text-emerald-600 tracking-tight leading-none">
-                      ₹{stats.revenue.toLocaleString('en-IN')}
-                    </h4>
-                    <p className="text-[11px] text-slate-400 font-medium mt-1.5 truncate">
-                      Excludes cancelled orders
-                    </p>
-                  </div>
-                  <div className="w-12 h-12 sm:w-13 sm:h-13 bg-emerald-50 rounded-2xl flex items-center justify-center text-emerald-600 shrink-0 border border-emerald-100/80 shadow-xs transition-transform duration-200 group-hover:scale-105">
-                    <IndianRupee size={22} className="stroke-[2.5]" />
-                  </div>
-                </div>
-              </div>
-
               {/* Order Status Filters & Actions */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-2 border-b border-slate-100 pb-4">
-                <div className="flex items-center gap-2.5 sm:gap-3 flex-wrap">
-                  <h3 className="font-black text-slate-800 text-lg flex items-center gap-2">
-                    <span>Recent Activity Orders</span>
-                    <span className="text-xs font-extrabold bg-slate-200 text-slate-700 px-2.5 py-0.5 rounded-full">
-                      {filteredOrders.length} Total
-                    </span>
+              <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs p-4 sm:p-5 space-y-4">
+                <div className="pb-3 border-b border-slate-100">
+                  <h3 className="font-extrabold text-slate-900 text-base sm:text-lg tracking-tight">
+                    Recent Activity Orders
                   </h3>
-
-                  {/* Proper Invoice Option replacing old CV button */}
-                  <button
-                    onClick={() => {
-                      if (filteredOrders.length > 0) {
-                        setSelectedOrderForInvoice(filteredOrders[0]);
-                      } else {
-                        showNotification("error", "No orders available to generate an invoice.");
-                      }
-                    }}
-                    disabled={filteredOrders.length === 0}
-                    className="flex items-center gap-1.5 px-3.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 disabled:bg-slate-100 text-indigo-700 disabled:text-slate-400 font-bold text-xs rounded-xl border border-indigo-200 disabled:border-slate-200 shadow-2xs transition-all cursor-pointer disabled:cursor-not-allowed shrink-0 active:scale-95"
-                    title="View, Print & Download Official Tax Invoice"
-                  >
-                    <FileText size={13} className="stroke-[2.5]" />
-                    <span>Invoice ({filteredOrders.length})</span>
-                  </button>
                 </div>
 
-                <div className="flex flex-wrap gap-1.5 overflow-x-auto pb-1 sm:pb-0">
+                <div className="flex flex-wrap items-center gap-1.5 overflow-x-auto pb-0.5 sm:pb-0">
                   {[
                     { key: "all", label: "All Orders" },
-                    { key: "pending", label: "1. Pending (New)" },
-                    { key: "accepted", label: "2. Accepted" },
-                    { key: "packaging", label: "3. Packaging 📦" },
-                    { key: "on_the_way", label: "4. On the Way 🚚" },
-                    { key: "delivered", label: "Completed Orders ✅" },
+                    { key: "pending", label: "Pending" },
+                    { key: "accepted", label: "Accepted" },
+                    { key: "packaging", label: "Packaging" },
+                    { key: "on_the_way", label: "On the Way" },
+                    { key: "delivered", label: "Completed" },
                     { key: "cancelled", label: "Cancelled" },
-                    { key: "returns", label: "Returns 🔄" }
+                    { key: "returns", label: "Returns" }
                   ].map(({ key, label }) => {
                     const count =
                       key === "all"
@@ -5689,22 +5812,21 @@ function AdminDashboard() {
                               (ord.status || "pending").toLowerCase() === key
                           ).length;
 
+                    const isActive = statusFilter === key;
                     return (
                       <button
                         key={key}
                         onClick={() => setStatusFilter(key)}
-                        className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap flex items-center gap-1.5 cursor-pointer ${
-                          statusFilter === key
-                            ? "bg-emerald-600 text-white shadow-sm shadow-emerald-200"
-                            : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-50"
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all whitespace-nowrap shrink-0 flex items-center gap-2 cursor-pointer border ${
+                          isActive
+                            ? "bg-emerald-600 text-white border-emerald-600 shadow-xs"
+                            : "bg-slate-50 text-slate-600 border-slate-200/80 hover:bg-slate-100 hover:text-slate-900"
                         }`}
                       >
                         <span>{label}</span>
                         <span
-                          className={`text-[10px] px-1.5 py-0.5 rounded-full font-extrabold ${
-                            statusFilter === key
-                              ? "bg-white/20 text-white"
-                              : "bg-slate-100 text-slate-500"
+                          className={`text-[11px] font-bold tabular-nums ${
+                            isActive ? "text-emerald-100" : "text-slate-400"
                           }`}
                         >
                           {count}
@@ -5820,8 +5942,8 @@ function AdminDashboard() {
                               </p>
                             </div>
 
-                            {/* Badge & Delete Button */}
-                            <div className="flex items-center gap-2 shrink-0">
+                            {/* Badge & Action Buttons */}
+                            <div className="flex items-center justify-end gap-1.5 sm:gap-2 flex-wrap">
                               <span
                                 className={`px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider shadow-xs ${
                                   currentStatus === "accepted"
@@ -6607,6 +6729,16 @@ function AdminDashboard() {
                 </div>
               )}
             </div>
+          ) : activeTab === "analytics" ? (
+            <AnalyticsView
+              orders={orders}
+              products={products}
+              searchQuery={searchQuery}
+              getTimestampMs={getTimestampMs}
+              normalizeStatus={normalizeStatus}
+              onRefresh={startOrdersSync}
+              onNavigateToOrders={() => setActiveTab("orders")}
+            />
           ) : (
             /* TAB 2: PRODUCTS MANAGEMENT (With Offer Badges, Category Filter & Actions) */
             <div className="space-y-4">
@@ -6625,7 +6757,7 @@ function AdminDashboard() {
                     <option value="all">All Categories ({products.length})</option>
                     {categories.map((c) => {
                       const count = products.filter(
-                        (p) => (p.category || "").trim().toLowerCase() === c.name.trim().toLowerCase()
+                        (p) => (p.category || "").trim().toLowerCase() === (c.name || "").trim().toLowerCase()
                       ).length;
                       return (
                         <option key={c.id} value={c.name}>
@@ -7001,6 +7133,21 @@ function AdminDashboard() {
             )}
           </div>
           <span className="text-[10px] mt-1">Offers</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab("analytics")}
+          className={`flex flex-col items-center justify-center flex-1 py-1 min-h-[48px] transition-all cursor-pointer ${
+            activeTab === "analytics"
+              ? "text-emerald-600 font-extrabold"
+              : "text-slate-500 hover:text-slate-800 font-medium"
+          }`}
+        >
+          <BarChart3
+            size={20}
+            className={activeTab === "analytics" ? "stroke-[2.5px]" : "stroke-2"}
+          />
+          <span className="text-[10px] mt-1">Analytics</span>
         </button>
 
         <button

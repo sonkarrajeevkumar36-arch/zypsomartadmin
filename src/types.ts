@@ -6,9 +6,12 @@ export interface OrderItem {
 
 export interface Order {
   id: string;
+  userId?: string;
   customerName: string;
   customerPhone: string;
+  customerEmail?: string;
   customerAddress: string;
+  village?: string;
   total: number;
   status: string;
   orderStatus?: string;
@@ -61,4 +64,51 @@ export interface Product {
 export interface Category {
   id: string;
   name: string;
+  imageUrl?: string;
+  image?: string;
+  displayOrder?: number;
+  isActive?: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export type BannerActionType =
+  | "none"
+  | "category"
+  | "offers"
+  | "search"
+  | "product"
+  | "url";
+
+export interface Banner {
+  id: string;
+  title: string;
+  subtitle: string;
+  buttonText: string;
+  imageUrl: string;
+  mobileImageUrl?: string;
+  actionType: BannerActionType;
+  actionValue: string;
+  enabled: boolean;
+  displayOrder: number;
+  badgeText?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface AppUser {
+  uid: string;
+  name: string;
+  mobile: string;
+  email: string;
+  village: string;
+  address?: string;
+  createdAt: string | number | null;
+  lastLoginAt: string | number | null;
+  disabled?: boolean;
+  emailVerified?: boolean;
+  providers?: string[];
+  photoURL?: string;
+  role?: string;
+  source: "auth" | "firestore" | "both";
 }

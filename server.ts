@@ -31,7 +31,9 @@ import {
   setProductOfferController,
   removeProductOfferController,
   listCategoriesController,
-  addCategoryController
+  addCategoryController,
+  updateCategoryController,
+  deleteCategoryController
 } from "./server/productController.js";
 
 async function startServer() {
@@ -39,9 +41,9 @@ async function startServer() {
   const server = http.createServer(app);
   const PORT = 3000;
 
-  // Body parser middlewares
-  app.use(express.json());
-  app.use(express.urlencoded({ extended: true }));
+  // Body parser middlewares (8MB limit supports compressed client-side image uploads)
+  app.use(express.json({ limit: "8mb" }));
+  app.use(express.urlencoded({ extended: true, limit: "8mb" }));
 
   // Request logging middleware
   app.use((req, res, next) => {
@@ -69,9 +71,12 @@ async function startServer() {
   app.post("/api/products/:id/offer", setProductOfferController);
   app.delete("/api/products/:id/offer", removeProductOfferController);
 
-  // Category API with fallback presets
+  // Category API with image support and fallback presets
   app.get("/api/categories", listCategoriesController);
   app.post("/api/categories", addCategoryController);
+  app.put("/api/categories/:id", updateCategoryController);
+  app.patch("/api/categories/:id", updateCategoryController);
+  app.delete("/api/categories/:id", deleteCategoryController);
 
   // Shop Open / Closed Status API (for Admin & Customer Apps)
   app.get("/api/shop/status", getShopStatusController);

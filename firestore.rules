@@ -7,33 +7,81 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\- ]+$');
+    }
+
+    function isValidUrlString(val) {
+      return val is string && val.size() <= 4000;
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll(['name']) &&
+        data.keys().hasOnly(['id', 'name', 'imageUrl', 'image', 'icon', 'displayOrder', 'isActive', 'createdAt', 'updatedAt']) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        (!('imageUrl' in data) || isValidUrlString(data.imageUrl)) &&
+        (!('image' in data) || isValidUrlString(data.image)) &&
+        (!('icon' in data) || (data.icon is string && data.icon.size() <= 64)) &&
+        (!('displayOrder' in data) || data.displayOrder is number) &&
+        (!('isActive' in data) || data.isActive is bool) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidBanner(data) {
+      return data.keys().hasAll(['title', 'imageUrl', 'enabled', 'displayOrder']) &&
+        data.keys().hasOnly([
+          'id', 'title', 'subtitle', 'buttonText', 'imageUrl', 'mobileImageUrl',
+          'actionType', 'actionValue', 'enabled', 'displayOrder', 'badgeText',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        isValidUrlString(data.imageUrl) && data.imageUrl.size() >= 1 &&
+        data.enabled is bool &&
+        data.displayOrder is number &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        (!('subtitle' in data) || (data.subtitle is string && data.subtitle.size() <= 300)) &&
+        (!('buttonText' in data) || (data.buttonText is string && data.buttonText.size() <= 60)) &&
+        (!('mobileImageUrl' in data) || isValidUrlString(data.mobileImageUrl)) &&
+        (!('actionType' in data) || data.actionType in ['none', 'category', 'offers', 'search', 'product', 'url']) &&
+        (!('actionValue' in data) || (data.actionValue is string && data.actionValue.size() <= 2000)) &&
+        (!('badgeText' in data) || (data.badgeText is string && data.badgeText.size() <= 60)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
     // Central Shop Settings (shopSettings/store)
-    // Read: open to everyone (Admin App & Customer App both need to know if shop is OPEN or CLOSED)
-    // Write: restricted to authenticated admin users
     match /shopSettings/{settingId} {
       allow read: if true;
       allow write: if isSignedIn();
     }
 
     // Orders Collection
-    // Read: allowed for admin and customers
-    // Create: customers can place orders
-    // Update & Delete: restricted to authenticated admin users
     match /orders/{orderId} {
       allow read: if true;
       allow create: if true;
       allow update, delete: if isSignedIn();
     }
 
-    // Products & Categories
+    // Products
     match /products/{productId} {
       allow read: if true;
       allow write: if isSignedIn();
     }
 
+    // Categories (Public read for Customer App, validated Admin write)
     match /categories/{categoryId} {
       allow read: if true;
-      allow write: if isSignedIn();
+      allow create, update: if isSignedIn() && isValidId(categoryId) && isValidCategory(request.resource.data);
+      allow delete: if isSignedIn() && isValidId(categoryId);
+    }
+
+    // Promotional Banners (Public read for Customer App, validated Admin write)
+    match /banners/{bannerId} {
+      allow read: if true;
+      allow create, update: if isSignedIn() && isValidId(bannerId) && isValidBanner(request.resource.data);
+      allow delete: if isSignedIn() && isValidId(bannerId);
     }
 
     // Admin Device Tokens & Notification Alerts
@@ -43,6 +91,13 @@ service cloud.firestore {
 
     match /adminAlerts/{alertId} {
       allow read, write: if isSignedIn();
+    }
+
+    // Registered Users Collection
+    match /users/{userId} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn();
+      allow delete: if false;
     }
 
     // Fallback deny for all other collections

@@ -86,7 +86,11 @@ async function processOrderCandidate(
     return;
   }
 
-  // Mark as observed immediately
+  // Mark as observed immediately (bounded to most recent 10,000 to prevent unbounded memory growth)
+  if (observedOrderIds.size > 10000) {
+    const oldest = observedOrderIds.values().next().value;
+    if (oldest) observedOrderIds.delete(oldest);
+  }
   observedOrderIds.add(orderId);
 
   // We only alert for new/pending orders (not delivered or cancelled)

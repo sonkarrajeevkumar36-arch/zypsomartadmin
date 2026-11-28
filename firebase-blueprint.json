@@ -57,6 +57,57 @@
         "updatedAt": { "type": "string" }
       },
       "required": ["name", "category", "price", "isAvailable"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Product category with display order and real product image URL",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "imageUrl": { "type": "string" },
+        "image": { "type": "string" },
+        "displayOrder": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["name"]
+    },
+    "Banner": {
+      "title": "Banner",
+      "description": "Promotional homepage slider banner with responsive images, CTA, display order, and destination action",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "subtitle": { "type": "string" },
+        "buttonText": { "type": "string" },
+        "imageUrl": { "type": "string" },
+        "mobileImageUrl": { "type": "string" },
+        "actionType": { "type": "string", "enum": ["none", "category", "offers", "search", "product", "url"] },
+        "actionValue": { "type": "string" },
+        "enabled": { "type": "boolean" },
+        "displayOrder": { "type": "number" },
+        "badgeText": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["title", "imageUrl", "enabled", "displayOrder"]
+    },
+    "User": {
+      "title": "User",
+      "description": "Registered customer or admin user profile with contact, village, registration, and last login timestamps",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "name": { "type": "string" },
+        "mobile": { "type": "string" },
+        "email": { "type": "string" },
+        "village": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "lastLoginAt": { "type": "string" }
+      }
     }
   },
   "firestore": {
@@ -71,6 +122,18 @@
     "/products/{productId}": {
       "schema": "Product",
       "description": "Product catalog items with pricing, inventory availability, and promotional offers"
+    },
+    "/categories/{categoryId}": {
+      "schema": "Category",
+      "description": "Store categories with real product image URLs and display order"
+    },
+    "/banners/{bannerId}": {
+      "schema": "Banner",
+      "description": "Promotional home page slider banners managed by Admin and consumed by Customer App"
+    },
+    "/users/{userId}": {
+      "schema": "User",
+      "description": "Registered user profiles synced with Firebase Authentication"
     }
   }
 }

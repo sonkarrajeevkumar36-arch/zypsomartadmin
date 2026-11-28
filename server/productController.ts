@@ -2,11 +2,58 @@ import { Request, Response } from "express";
 import fs from "fs";
 import path from "path";
 import { getApps } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
 import { getFirestore } from "firebase-admin/firestore";
 
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || "zypso-mart-cd989";
 const FIRESTORE_REST_BASE = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents`;
 const FIREBASE_API_KEY = "AIzaSyDxztzPoCTCzckaEsvupHJOyCHEhAxr9DU";
+
+function sanitizeMediaOrActionUrl(rawUrl: unknown): string {
+  const url = String(rawUrl || "").trim();
+  if (!url) return "";
+  if (url.startsWith("/") && !url.startsWith("//")) return url;
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(url)) return url;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return url;
+    }
+  } catch {}
+  return "";
+}
+
+async function verifyCallerIdToken(authHeader?: string): Promise<{ uid: string; email?: string } | null> {
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
+  const idToken = authHeader.slice(7).trim();
+  if (!idToken) return null;
+
+  const apps = getApps();
+  if (apps.length > 0) {
+    try {
+      const decoded = await getAuth(apps[0]!).verifyIdToken(idToken);
+      return { uid: decoded.uid, email: decoded.email };
+    } catch {}
+  }
+
+  try {
+    const res = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${FIREBASE_API_KEY}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ idToken })
+      }
+    );
+    if (!res.ok) return null;
+    const data = await res.json();
+    const user = Array.isArray(data?.users) ? data.users[0] : null;
+    if (!user?.localId) return null;
+    return { uid: user.localId, email: user.email };
+  } catch {
+    return null;
+  }
+}
 
 const DATA_DIR = path.join(process.cwd(), ".data");
 const PRODUCTS_FILE = path.join(DATA_DIR, "products.json");
@@ -536,42 +583,134 @@ export async function removeProductOfferController(req: Request, res: Response):
   }
 }
 
+export interface ServerCategory {
+  id: string;
+  name: string;
+  imageUrl?: string;
+  image?: string;
+  displayOrder?: number;
+  isActive?: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+function loadCategoriesDiskList(): ServerCategory[] {
+  if (!fs.existsSync(CATEGORIES_FILE)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(CATEGORIES_FILE, "utf8"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCategoriesDiskList(list: ServerCategory[]): void {
+  try {
+    fs.writeFileSync(CATEGORIES_FILE, JSON.stringify(list, null, 2), "utf8");
+  } catch (err) {
+    console.warn("[ProductController] Failed to write categories to disk:", err);
+  }
+}
+
+async function syncCategoryToFirestore(
+  categoryId: string,
+  categoryData: ServerCategory,
+  authToken?: string
+): Promise<void> {
+  try {
+    const apps = getApps();
+    if (apps.length > 0) {
+      try {
+        const adminDb = getFirestore(apps[0]!);
+        await adminDb.collection("categories").doc(categoryId).set(categoryData, { merge: true });
+        return;
+      } catch {}
+    }
+
+    const baseUrl = `${FIRESTORE_REST_BASE}/categories/${encodeURIComponent(categoryId)}?key=${FIREBASE_API_KEY}`;
+    const firestoreFields: Record<string, any> = {};
+    for (const [key, val] of Object.entries(categoryData)) {
+      if (val === undefined) continue;
+      if (typeof val === "string") firestoreFields[key] = { stringValue: val };
+      else if (typeof val === "boolean") firestoreFields[key] = { booleanValue: val };
+      else if (typeof val === "number") {
+        firestoreFields[key] = Number.isInteger(val)
+          ? { integerValue: val.toString() }
+          : { doubleValue: val };
+      } else if (val === null) firestoreFields[key] = { nullValue: null };
+    }
+
+    const fieldKeys = Object.keys(firestoreFields);
+    const maskQuery = fieldKeys.map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join("&");
+    const fullUrl = maskQuery ? `${baseUrl}&${maskQuery}` : baseUrl;
+
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (authToken) headers["Authorization"] = authToken;
+
+    await fetch(fullUrl, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ fields: firestoreFields })
+    }).catch(() => {});
+  } catch (err: any) {
+    console.warn(`[ProductController] Category Firestore sync notice for ${categoryId}:`, err?.message || err);
+  }
+}
+
+async function deleteCategoryFromFirestore(categoryId: string, authToken?: string): Promise<void> {
+  try {
+    const apps = getApps();
+    if (apps.length > 0) {
+      try {
+        const adminDb = getFirestore(apps[0]!);
+        await adminDb.collection("categories").doc(categoryId).delete();
+        return;
+      } catch {}
+    }
+    const url = `${FIRESTORE_REST_BASE}/categories/${encodeURIComponent(categoryId)}?key=${FIREBASE_API_KEY}`;
+    const headers: Record<string, string> = {};
+    if (authToken) headers["Authorization"] = authToken;
+    await fetch(url, { method: "DELETE", headers }).catch(() => {});
+  } catch {}
+}
+
 /**
-/**
- * Controller: List Categories with presets fallback & dynamically extracted product categories
+ * Controller: List Categories with image URLs, presets fallback & dynamically extracted product categories
  * GET /api/categories
  */
 export async function listCategoriesController(req: Request, res: Response): Promise<void> {
   try {
-    const catMap = new Map<string, { id: string; name: string; icon?: string }>();
+    const catMap = new Map<string, ServerCategory>();
 
-    // 1. Load from CATEGORIES_FILE if present
-    if (fs.existsSync(CATEGORIES_FILE)) {
-      try {
-        const fileContent = fs.readFileSync(CATEGORIES_FILE, "utf8");
-        const parsed = JSON.parse(fileContent);
-        if (Array.isArray(parsed)) {
-          parsed.forEach((c) => {
-            const name = String(c.name || "").trim();
-            if (name) {
-              catMap.set(name.toLowerCase(), {
-                id: c.id || `cat_${name.toLowerCase()}`,
-                name: name,
-                icon: c.icon || ""
-              });
-            }
-          });
-        }
-      } catch {}
-    }
+    // 1. Load from CATEGORIES_FILE if present (preserve all existing IDs & images)
+    const diskList = loadCategoriesDiskList();
+    diskList.forEach((c: any) => {
+      const name = String(c.name || "").trim();
+      if (name) {
+        const imageUrl = sanitizeMediaOrActionUrl(c.imageUrl || c.image || "");
+        catMap.set(name.toLowerCase(), {
+          id: c.id || `cat_${name.toLowerCase()}`,
+          name,
+          imageUrl,
+          image: imageUrl,
+          displayOrder: Number.isFinite(Number(c.displayOrder)) ? Number(c.displayOrder) : undefined,
+          isActive: c.isActive !== false,
+          createdAt: c.createdAt,
+          updatedAt: c.updatedAt
+        });
+      }
+    });
 
-    // 2. Discover all categories from loaded products in memory
+    // 2. Discover any categories from loaded products in memory
     for (const p of productsCache.values()) {
       const pCat = String(p.category || "").trim();
       if (pCat && !catMap.has(pCat.toLowerCase())) {
         catMap.set(pCat.toLowerCase(), {
           id: `cat_prod_${encodeURIComponent(pCat.toLowerCase())}`,
-          name: pCat
+          name: pCat,
+          imageUrl: "",
+          image: "",
+          isActive: true
         });
       }
     }
@@ -581,14 +720,21 @@ export async function listCategoriesController(req: Request, res: Response): Pro
       DEFAULT_PRESET_CATEGORIES.forEach((name, i) => {
         catMap.set(name.toLowerCase(), {
           id: `preset_cat_${i + 1}`,
-          name
+          name,
+          imageUrl: "",
+          image: "",
+          displayOrder: i + 1,
+          isActive: true
         });
       });
     }
 
-    const categories = Array.from(catMap.values()).sort((a, b) =>
-      a.name.localeCompare(b.name, undefined, { sensitivity: "base" })
-    );
+    const categories = Array.from(catMap.values()).sort((a, b) => {
+      const orderA = Number.isFinite(Number(a.displayOrder)) ? Number(a.displayOrder) : 9999;
+      const orderB = Number.isFinite(Number(b.displayOrder)) ? Number(b.displayOrder) : 9999;
+      if (orderA !== orderB) return orderA - orderB;
+      return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    });
 
     res.status(200).json({
       success: true,
@@ -600,38 +746,180 @@ export async function listCategoriesController(req: Request, res: Response): Pro
 }
 
 /**
- * Controller: Add a category
+ * Controller: Add a category (supports imageUrl upload/URL)
  * POST /api/categories
  */
 export async function addCategoryController(req: Request, res: Response): Promise<void> {
   try {
-    const name = String(req.body.name || "").trim();
+    const verifiedUser = await verifyCallerIdToken(req.headers.authorization);
+    if (!verifiedUser) {
+      res.status(401).json({ success: false, error: "Unauthorized: Admin token required." });
+      return;
+    }
+
+    const name = String(req.body?.name || "").trim();
     if (!name) {
       res.status(400).json({ success: false, error: "Category name is required." });
       return;
     }
 
-    let list: Array<{ id: string; name: string; icon?: string }> = [];
-    if (fs.existsSync(CATEGORIES_FILE)) {
-      try {
-        list = JSON.parse(fs.readFileSync(CATEGORIES_FILE, "utf8"));
-      } catch {}
-    }
+    const imageUrl = sanitizeMediaOrActionUrl(req.body?.imageUrl || req.body?.image || "");
+    const displayOrder = Number.isFinite(Number(req.body?.displayOrder))
+      ? Number(req.body.displayOrder)
+      : undefined;
+    const isActive = req.body?.isActive !== false;
+    const now = new Date().toISOString();
 
-    const exists = list.some((c) => c.name.toLowerCase() === name.toLowerCase());
-    if (!exists) {
-      const newCat = {
-        id: `cat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    const list = loadCategoriesDiskList();
+    const existingIndex = list.findIndex((c) => (c.name || "").trim().toLowerCase() === name.toLowerCase());
+
+    if (existingIndex === -1) {
+      const newCat: ServerCategory = {
+        id: String(req.body?.id || "").trim() || `cat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         name,
-        icon: req.body.icon || "📦"
+        imageUrl,
+        image: imageUrl,
+        displayOrder: displayOrder ?? list.length + 1,
+        isActive,
+        createdAt: now,
+        updatedAt: now
       };
       list.push(newCat);
-      fs.writeFileSync(CATEGORIES_FILE, JSON.stringify(list, null, 2), "utf8");
+      saveCategoriesDiskList(list);
+      syncCategoryToFirestore(newCat.id, newCat, req.headers.authorization);
       res.status(201).json({ success: true, category: newCat });
       return;
     }
 
-    res.status(200).json({ success: true, message: "Category already exists." });
+    // Update image if provided on duplicate create
+    const existing = list[existingIndex];
+    const updated: ServerCategory = {
+      ...existing,
+      name,
+      imageUrl: imageUrl || existing.imageUrl || existing.image || "",
+      image: imageUrl || existing.imageUrl || existing.image || "",
+      displayOrder: displayOrder ?? existing.displayOrder,
+      isActive,
+      updatedAt: now
+    };
+    list[existingIndex] = updated;
+    saveCategoriesDiskList(list);
+    syncCategoryToFirestore(updated.id, updated, req.headers.authorization);
+    res.status(200).json({ success: true, category: updated, message: "Category updated." });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+}
+
+/**
+ * Controller: Update an existing category or its image
+ * PUT / PATCH /api/categories/:id
+ */
+export async function updateCategoryController(req: Request, res: Response): Promise<void> {
+  try {
+    const verifiedUser = await verifyCallerIdToken(req.headers.authorization);
+    if (!verifiedUser) {
+      res.status(401).json({ success: false, error: "Unauthorized: Admin token required." });
+      return;
+    }
+
+    const categoryId = String(req.params.id || req.body?.id || "").trim();
+    if (!categoryId) {
+      res.status(400).json({ success: false, error: "Category ID is required." });
+      return;
+    }
+
+    const list = loadCategoriesDiskList();
+    const bodyName = req.body?.name !== undefined ? String(req.body.name).trim() : undefined;
+    let idx = list.findIndex((c) => c.id === categoryId);
+    if (idx === -1 && bodyName) {
+      idx = list.findIndex((c) => (c.name || "").trim().toLowerCase() === bodyName.toLowerCase());
+    }
+
+    const existing: ServerCategory =
+      idx >= 0
+        ? list[idx]
+        : {
+            id: categoryId,
+            name: bodyName || "",
+            imageUrl: "",
+            image: "",
+            isActive: true,
+            createdAt: new Date().toISOString()
+          };
+
+    const nextName = bodyName || existing.name;
+    if (!nextName) {
+      res.status(400).json({ success: false, error: "Category name cannot be empty." });
+      return;
+    }
+
+    const hasImageOverride = req.body?.imageUrl !== undefined || req.body?.image !== undefined;
+    const nextImage = hasImageOverride
+      ? sanitizeMediaOrActionUrl(req.body.imageUrl ?? req.body.image ?? "")
+      : sanitizeMediaOrActionUrl(existing.imageUrl || existing.image || "");
+
+    const updated: ServerCategory = {
+      id: existing.id || categoryId,
+      name: nextName,
+      imageUrl: nextImage,
+      image: nextImage,
+      displayOrder:
+        req.body?.displayOrder !== undefined && Number.isFinite(Number(req.body.displayOrder))
+          ? Number(req.body.displayOrder)
+          : existing.displayOrder,
+      isActive: req.body?.isActive !== undefined ? Boolean(req.body.isActive) : existing.isActive !== false,
+      createdAt: existing.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+
+    if (idx >= 0) {
+      list[idx] = updated;
+    } else {
+      list.push(updated);
+    }
+
+    saveCategoriesDiskList(list);
+    syncCategoryToFirestore(updated.id, updated, req.headers.authorization);
+
+    res.status(200).json({
+      success: true,
+      category: updated,
+      message: `Category "${updated.name}" updated.`
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+}
+
+/**
+ * Controller: Delete a category
+ * DELETE /api/categories/:id
+ */
+export async function deleteCategoryController(req: Request, res: Response): Promise<void> {
+  try {
+    const verifiedUser = await verifyCallerIdToken(req.headers.authorization);
+    if (!verifiedUser) {
+      res.status(401).json({ success: false, error: "Unauthorized: Admin token required." });
+      return;
+    }
+
+    const categoryId = String(req.params.id || "").trim();
+    if (!categoryId) {
+      res.status(400).json({ success: false, error: "Category ID is required." });
+      return;
+    }
+
+    const list = loadCategoriesDiskList();
+    const filtered = list.filter((c) => c.id !== categoryId);
+    saveCategoriesDiskList(filtered);
+    deleteCategoryFromFirestore(categoryId, req.headers.authorization);
+
+    res.status(200).json({
+      success: true,
+      categoryId,
+      message: "Category deleted successfully."
+    });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
