@@ -1,16 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Bell,
-  Check,
   CheckCircle2,
-  ChevronDown,
   Clock,
   ExternalLink,
   History,
   Image as ImageIcon,
-  Link2,
-  Package,
   RefreshCcw,
   RotateCcw,
   Search,
@@ -18,16 +14,10 @@ import {
   Smartphone,
   UserCheck,
   Users,
-  X,
   XCircle
 } from "lucide-react";
-import { collection, getDocs } from "firebase/firestore";
-import { db } from "../firebase";
 import { adminFetch } from "../utils/adminApi";
 import {
-  DEFAULT_USER_APP_PRODUCT_ROUTE,
-  DEFAULT_USER_APP_URL,
-  buildProductDetailUrl,
   normalizeAndValidateClickUrl,
   validatePushMediaUrl
 } from "../../shared/pushValidation";
@@ -43,28 +33,12 @@ interface CustomerSummary {
   lastLoginAt?: string;
 }
 
-interface PushProductItem {
-  id: string;
-  slug?: string;
-  name: string;
-  category: string;
-  price: number;
-  offerPrice?: number;
-  offerEnabled?: boolean;
-  unit?: string;
-  imageUrl?: string;
-  isAvailable: boolean;
-}
-
 interface PushCampaign {
   id: string;
   title: string;
   message: string;
   imageUrl?: string;
   clickUrl?: string;
-  productId?: string;
-  productSlug?: string;
-  productName?: string;
   targetType: "all" | "selected";
   targetCustomerIds: string[];
   targetCustomerCount: number;
@@ -84,12 +58,6 @@ interface PushNotificationsViewProps {
   showNotification: (type: "success" | "error", text: string) => void;
 }
 
-const FALLBACK_USER_APP_URL =
-  String(import.meta.env.VITE_USER_APP_URL || DEFAULT_USER_APP_URL).trim() || DEFAULT_USER_APP_URL;
-const FALLBACK_PRODUCT_ROUTE =
-  String(import.meta.env.VITE_USER_APP_PRODUCT_ROUTE || DEFAULT_USER_APP_PRODUCT_ROUTE).trim() ||
-  DEFAULT_USER_APP_PRODUCT_ROUTE;
-
 export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
   searchQuery,
   showNotification
@@ -100,11 +68,6 @@ export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
     reachableCustomers: 0,
     totalTokens: 0
   });
-  const [products, setProducts] = useState<PushProductItem[]>([]);
-  const [loadingProducts, setLoadingProducts] = useState<boolean>(true);
-  const [userAppUrl, setUserAppUrl] = useState<string>(FALLBACK_USER_APP_URL);
-  const [productRouteTemplate, setProductRouteTemplate] = useState<string>(FALLBACK_PRODUCT_ROUTE);
-
   const [history, setHistory] = useState<PushCampaign[]>([]);
   const [totals, setTotals] = useState({
     campaigns: 0,
@@ -128,14 +91,6 @@ export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
   const [imagePreviewStatus, setImagePreviewStatus] = useState<"idle" | "loading" | "loaded" | "error">("idle");
   const [hasAttemptedSubmit, setHasAttemptedSubmit] = useState(false);
 
-  // Link Notification to Product state
-  const [selectedProductId, setSelectedProductId] = useState<string>("");
-  const [isProductDropdownOpen, setIsProductDropdownOpen] = useState<boolean>(false);
-  const [productSearch, setProductSearch] = useState<string>("");
-  const [autoFilledProductUrl, setAutoFilledProductUrl] = useState<string>("");
-  const [autoFilledProductImage, setAutoFilledProductImage] = useState<string>("");
-  const productDropdownRef = useRef<HTMLDivElement | null>(null);
-
   // Send status & latest report
   const [isSending, setIsSending] = useState(false);
   const [sendResult, setSendResult] = useState<{
@@ -147,44 +102,14 @@ export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
   const imageValidation = useMemo(() => validatePushMediaUrl(imageUrl), [imageUrl]);
   const clickValidation = useMemo(() => normalizeAndValidateClickUrl(clickUrl), [clickUrl]);
 
-  const selectedProduct = useMemo(
-    () => products.find((p) => p.id === selectedProductId) || null,
-    [products, selectedProductId]
-  );
-
-  const generatedSelectedProductUrl = useMemo(() => {
-    if (!selectedProduct) return "";
-    return buildProductDetailUrl({
-      productId: selectedProduct.id,
-      productSlug: selectedProduct.slug,
-      baseUrl: userAppUrl,
-      routeTemplate: productRouteTemplate
-    });
-  }, [selectedProduct, userAppUrl, productRouteTemplate]);
-
-  useEffect(() => {
-    const handleOutsideClick = (e: MouseEvent) => {
-      if (
-        productDropdownRef.current &&
-        !productDropdownRef.current.contains(e.target as Node)
-      ) {
-        setIsProductDropdownOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", handleOutsideClick);
-    return () => document.removeEventListener("mousedown", handleOutsideClick);
-  }, []);
-
   const loadPushData = async () => {
     setLoadingData(true);
-    setLoadingProducts(true);
     setLoadError("");
     setBackendWarnings([]);
     try {
-      const [custRes, histRes, prodRes] = await Promise.all([
+      const [custRes, histRes] = await Promise.all([
         adminFetch("/api/admin/push/customers"),
-        adminFetch("/api/admin/push/history"),
-        adminFetch("/api/admin/push/products")
+        adminFetch("/api/admin/push/history")
       ]);
 
       const errors: string[] = [];
@@ -236,60 +161,6 @@ export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
         errors.push(histJson?.error || `Failed to load history (HTTP ${histRes.status}).`);
       }
 
-      // Load Firestore products (prefer backend endpoint, fallback to direct Firestore SDK read)
-      let loadedProducts: PushProductItem[] = [];
-      const prodJson = await prodRes.json().catch(() => null);
-      if (prodRes.ok && prodJson?.success && Array.isArray(prodJson.products)) {
-        loadedProducts = prodJson.products;
-        if (typeof prodJson.userAppUrl === "string" && prodJson.userAppUrl.trim()) {
-          setUserAppUrl(prodJson.userAppUrl.trim());
-        }
-        if (typeof prodJson.productRouteTemplate === "string" && prodJson.productRouteTemplate.trim()) {
-          setProductRouteTemplate(prodJson.productRouteTemplate.trim());
-        }
-      } else {
-        try {
-          const snap = await getDocs(collection(db, "products"));
-          loadedProducts = snap.docs
-            .map((d) => {
-              const data = d.data() || {};
-              const name = String(data.name || "").trim();
-              if (!name) return null;
-              const rawSlug =
-                typeof data.slug === "string" && data.slug.trim()
-                  ? data.slug.trim()
-                  : typeof data.productSlug === "string" && data.productSlug.trim()
-                  ? data.productSlug.trim()
-                  : undefined;
-              const rawImage = String(data.imageUrl || data.image || "").trim();
-              const validImg = validatePushMediaUrl(rawImage);
-              const priceNum = Number(data.price);
-              const offerPriceNum = Number(data.offerPrice);
-              const hasOffer =
-                Boolean(data.isOffer) &&
-                data.offerEnabled !== false &&
-                Number.isFinite(offerPriceNum) &&
-                offerPriceNum > 0;
-              return {
-                id: d.id,
-                ...(rawSlug ? { slug: rawSlug } : {}),
-                name,
-                category: String(data.category || "").trim(),
-                price: Number.isFinite(priceNum) ? priceNum : 0,
-                ...(hasOffer ? { offerPrice: offerPriceNum, offerEnabled: true } : {}),
-                ...(typeof data.unit === "string" && data.unit.trim() ? { unit: data.unit.trim() } : {}),
-                ...(validImg.valid && validImg.value ? { imageUrl: validImg.value } : {}),
-                isAvailable: data.isAvailable !== false
-              } as PushProductItem;
-            })
-            .filter((p): p is PushProductItem => p !== null)
-            .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
-        } catch (firestoreProdErr) {
-          console.warn("[PushNotifications] Product directory fallback notice:", firestoreProdErr);
-        }
-      }
-      setProducts(loadedProducts);
-
       if (errors.length > 0) {
         setLoadError(errors.join(" "));
       }
@@ -297,7 +168,6 @@ export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
       setLoadError(err?.message || "Network error while loading push notification data.");
     } finally {
       setLoadingData(false);
-      setLoadingProducts(false);
     }
   };
 
@@ -322,18 +192,6 @@ export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
     );
   }, [customers, customerSearch, searchQuery]);
 
-  const filteredProducts = useMemo(() => {
-    const q = productSearch.trim().toLowerCase();
-    if (!q) return products;
-    return products.filter(
-      (p) =>
-        p.name.toLowerCase().includes(q) ||
-        p.category.toLowerCase().includes(q) ||
-        p.id.toLowerCase().includes(q) ||
-        (p.slug || "").toLowerCase().includes(q)
-    );
-  }, [products, productSearch]);
-
   const filteredHistory = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return history;
@@ -341,62 +199,9 @@ export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
       (h) =>
         h.title.toLowerCase().includes(q) ||
         h.message.toLowerCase().includes(q) ||
-        (h.productName || "").toLowerCase().includes(q) ||
-        (h.productId || "").toLowerCase().includes(q) ||
         (h.sentBy || "").toLowerCase().includes(q)
     );
   }, [history, searchQuery]);
-
-  const handleSelectProduct = (product: PushProductItem) => {
-    setSelectedProductId(product.id);
-    setIsProductDropdownOpen(false);
-    setProductSearch("");
-
-    const productUrl = buildProductDetailUrl({
-      productId: product.id,
-      productSlug: product.slug,
-      baseUrl: userAppUrl,
-      routeTemplate: productRouteTemplate
-    });
-
-    if (productUrl) {
-      setClickUrl(productUrl);
-      setAutoFilledProductUrl(productUrl);
-    }
-
-    // Conveniently use product's real image if Image URL is empty or was auto-filled by a previous product
-    const shouldReplaceImage =
-      !imageUrl.trim() || (autoFilledProductImage && imageUrl.trim() === autoFilledProductImage);
-    if (shouldReplaceImage && product.imageUrl && validatePushMediaUrl(product.imageUrl).valid) {
-      setImageUrl(product.imageUrl);
-      setAutoFilledProductImage(product.imageUrl);
-      setImagePreviewStatus("loading");
-    } else if (shouldReplaceImage && !product.imageUrl) {
-      setImageUrl("");
-      setAutoFilledProductImage("");
-      setImagePreviewStatus("idle");
-    }
-  };
-
-  const handleClearSelectedProduct = () => {
-    setSelectedProductId("");
-    setIsProductDropdownOpen(false);
-    if (autoFilledProductUrl && clickUrl.trim() === autoFilledProductUrl) {
-      setClickUrl("");
-    }
-    setAutoFilledProductUrl("");
-    if (autoFilledProductImage && imageUrl.trim() === autoFilledProductImage) {
-      setImageUrl("");
-      setImagePreviewStatus("idle");
-    }
-    setAutoFilledProductImage("");
-  };
-
-  const handleResetToProductUrl = () => {
-    if (!generatedSelectedProductUrl) return;
-    setClickUrl(generatedSelectedProductUrl);
-    setAutoFilledProductUrl(generatedSelectedProductUrl);
-  };
 
   const toggleCustomerSelection = (uid: string) => {
     setSelectedCustomerIds((prev) => {
@@ -422,9 +227,6 @@ export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
     setImageUrl(nextImg);
     setImagePreviewStatus(nextImg && validatePushMediaUrl(nextImg).valid ? "loading" : "idle");
     setClickUrl(campaign.clickUrl || "");
-    setSelectedProductId(campaign.productId || "");
-    setAutoFilledProductUrl(campaign.productId && campaign.clickUrl ? campaign.clickUrl : "");
-    setAutoFilledProductImage("");
     setHasAttemptedSubmit(false);
     if (campaign.targetType === "selected" && Array.isArray(campaign.targetCustomerIds)) {
       setTargetType("selected");
@@ -449,8 +251,7 @@ export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
     const cleanTitle = title.trim();
     const cleanMessage = message.trim();
     const imgCheck = validatePushMediaUrl(imageUrl);
-    const effectiveClickRaw = clickUrl.trim() || generatedSelectedProductUrl;
-    const clkCheck = normalizeAndValidateClickUrl(effectiveClickRaw);
+    const clkCheck = normalizeAndValidateClickUrl(clickUrl);
 
     if (!cleanTitle) {
       showNotification("error", "Please enter a notification title.");
@@ -488,7 +289,6 @@ export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
           message: cleanMessage,
           imageUrl: imgCheck.value || undefined,
           clickUrl: clkCheck.value || undefined,
-          productId: selectedProduct?.id || undefined,
           targetType,
           customerIds: targetType === "selected" ? Array.from(selectedCustomerIds) : undefined
         })
@@ -509,11 +309,6 @@ export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
         setMessage("");
         setImageUrl("");
         setClickUrl("");
-        setSelectedProductId("");
-        setAutoFilledProductUrl("");
-        setAutoFilledProductImage("");
-        setProductSearch("");
-        setIsProductDropdownOpen(false);
         setImagePreviewStatus("idle");
         setHasAttemptedSubmit(false);
         await loadPushData();
@@ -561,11 +356,6 @@ export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
   const showImageUrlError = Boolean(imageUrl.trim()) && !imageValidation.valid;
   const showClickUrlError = Boolean(clickUrl.trim()) && !clickValidation.valid;
   const canRenderImagePreview = Boolean(imageUrl.trim()) && imageValidation.valid;
-  const isManualClickOverride =
-    Boolean(selectedProduct) &&
-    Boolean(generatedSelectedProductUrl) &&
-    Boolean(clickUrl.trim()) &&
-    clickUrl.trim() !== generatedSelectedProductUrl;
 
   return (
     <div className="space-y-5">
@@ -673,7 +463,7 @@ export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
       {/* Main Two-Column Grid: Composer + History */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Left: Notification Composer */}
-        <section className="lg:col-span-6 bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-visible">
+        <section className="lg:col-span-6 bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
           <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
             <div className="flex items-center gap-2.5">
               <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center border border-emerald-100">
@@ -693,7 +483,7 @@ export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
               onClick={loadPushData}
               disabled={loadingData}
               className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 transition-colors cursor-pointer disabled:opacity-50"
-              title="Refresh Customers, Products & History"
+              title="Refresh Customers & History"
             >
               <RefreshCcw size={15} className={loadingData ? "animate-spin text-emerald-600" : ""} />
             </button>
@@ -902,283 +692,6 @@ export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
               )}
             </div>
 
-            {/* Link Notification to Product (Firestore Products Search & Select) */}
-            <div ref={productDropdownRef} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <label className="flex items-center gap-1.5 text-xs font-bold text-slate-800 uppercase tracking-wider">
-                  <Link2 size={14} className="text-emerald-600" />
-                  <span>Link Notification to Product (Optional)</span>
-                </label>
-                <span className="text-[11px] font-semibold text-slate-500">
-                  {loadingProducts ? "Syncing..." : `${products.length} products`}
-                </span>
-              </div>
-
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => setIsProductDropdownOpen((prev) => !prev)}
-                  className="w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl border border-slate-200 bg-white hover:border-emerald-400 text-left transition-colors cursor-pointer"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    {selectedProduct ? (
-                      <>
-                        {selectedProduct.imageUrl ? (
-                          <img
-                            src={selectedProduct.imageUrl}
-                            alt={selectedProduct.name}
-                            className="w-7 h-7 rounded-lg object-cover border border-slate-200 shrink-0"
-                            referrerPolicy="no-referrer"
-                          />
-                        ) : (
-                          <div className="w-7 h-7 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
-                            <Package size={14} />
-                          </div>
-                        )}
-                        <div className="min-w-0">
-                          <p className="text-xs sm:text-sm font-bold text-slate-900 truncate">
-                            {selectedProduct.name}
-                          </p>
-                          <p className="text-[11px] text-slate-500 truncate">
-                            ID: {selectedProduct.id}
-                            {selectedProduct.slug ? ` • Slug: ${selectedProduct.slug}` : ""}
-                          </p>
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <Package size={16} className="text-slate-400 shrink-0" />
-                        <span className="text-xs sm:text-sm text-slate-500 truncate">
-                          Search and select a product from Firestore...
-                        </span>
-                      </>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    {selectedProduct && (
-                      <span
-                        role="button"
-                        tabIndex={0}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleClearSelectedProduct();
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.stopPropagation();
-                            e.preventDefault();
-                            handleClearSelectedProduct();
-                          }
-                        }}
-                        className="p-1 rounded-md hover:bg-slate-100 text-slate-400 hover:text-rose-600 cursor-pointer"
-                        title="Unlink product"
-                      >
-                        <X size={14} />
-                      </span>
-                    )}
-                    <ChevronDown
-                      size={16}
-                      className={`text-slate-400 transition-transform ${
-                        isProductDropdownOpen ? "rotate-180" : ""
-                      }`}
-                    />
-                  </div>
-                </button>
-
-                {isProductDropdownOpen && (
-                  <div className="absolute left-0 right-0 mt-1.5 z-30 bg-white rounded-xl border border-slate-200 shadow-xl overflow-hidden">
-                    <div className="p-2 border-b border-slate-100 bg-slate-50">
-                      <div className="relative">
-                        <Search
-                          size={14}
-                          className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400"
-                        />
-                        <input
-                          type="text"
-                          autoFocus
-                          value={productSearch}
-                          onChange={(e) => setProductSearch(e.target.value)}
-                          placeholder="Search by product name, category, ID, or slug..."
-                          className="w-full pl-8 pr-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs outline-none focus:border-emerald-500"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="max-h-60 overflow-y-auto divide-y divide-slate-100">
-                      {loadingProducts ? (
-                        <div className="p-4 text-center text-xs text-slate-500">
-                          Loading products from Firestore...
-                        </div>
-                      ) : filteredProducts.length === 0 ? (
-                        <div className="p-4 text-center text-xs text-slate-500">
-                          No matching products found in Firestore catalog.
-                        </div>
-                      ) : (
-                        filteredProducts.map((prod) => {
-                          const isSelected = prod.id === selectedProductId;
-                          const displayPrice =
-                            prod.offerEnabled && prod.offerPrice ? prod.offerPrice : prod.price;
-                          return (
-                            <button
-                              key={prod.id}
-                              type="button"
-                              onClick={() => handleSelectProduct(prod)}
-                              className={`w-full px-3 py-2.5 flex items-center justify-between gap-2.5 text-left transition-colors cursor-pointer ${
-                                isSelected ? "bg-emerald-50/80" : "hover:bg-slate-50"
-                              }`}
-                            >
-                              <div className="flex items-center gap-2.5 min-w-0">
-                                {prod.imageUrl ? (
-                                  <img
-                                    src={prod.imageUrl}
-                                    alt={prod.name}
-                                    className="w-9 h-9 rounded-lg object-cover border border-slate-200 shrink-0"
-                                    referrerPolicy="no-referrer"
-                                  />
-                                ) : (
-                                  <div className="w-9 h-9 rounded-lg bg-slate-100 text-slate-400 flex items-center justify-center shrink-0">
-                                    <Package size={15} />
-                                  </div>
-                                )}
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-1.5">
-                                    <p className="text-xs font-bold text-slate-900 truncate">
-                                      {prod.name}
-                                    </p>
-                                    {!prod.isAvailable && (
-                                      <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 shrink-0">
-                                        Out of stock
-                                      </span>
-                                    )}
-                                  </div>
-                                  <p className="text-[11px] text-slate-500 truncate">
-                                    {prod.category || "Uncategorized"} • ₹{displayPrice}
-                                    {prod.unit ? `/${prod.unit}` : ""}
-                                  </p>
-                                  <p className="text-[10px] text-slate-400 font-mono truncate">
-                                    ID: {prod.id}
-                                    {prod.slug ? ` • slug: ${prod.slug}` : ""}
-                                  </p>
-                                </div>
-                              </div>
-                              {isSelected && (
-                                <Check size={16} className="text-emerald-600 shrink-0" />
-                              )}
-                            </button>
-                          );
-                        })
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Selected Product Preview Card */}
-              {selectedProduct && (
-                <div className="bg-white rounded-xl border border-emerald-200 p-3 space-y-2 shadow-2xs">
-                  <div className="flex items-start justify-between gap-2.5">
-                    <div className="flex items-center gap-3 min-w-0">
-                      {selectedProduct.imageUrl ? (
-                        <img
-                          src={selectedProduct.imageUrl}
-                          alt={selectedProduct.name}
-                          className="w-12 h-12 rounded-xl object-cover border border-slate-200 shrink-0"
-                          referrerPolicy="no-referrer"
-                        />
-                      ) : (
-                        <div className="w-12 h-12 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center border border-emerald-100 shrink-0">
-                          <Package size={20} />
-                        </div>
-                      )}
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <h4 className="text-xs sm:text-sm font-extrabold text-slate-900 truncate">
-                            {selectedProduct.name}
-                          </h4>
-                          <span
-                            className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
-                              selectedProduct.isAvailable
-                                ? "bg-emerald-100 text-emerald-700"
-                                : "bg-rose-100 text-rose-700"
-                            }`}
-                          >
-                            {selectedProduct.isAvailable ? "In Stock" : "Out of Stock"}
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-600 mt-0.5">
-                          {selectedProduct.category || "Product"} •{" "}
-                          {selectedProduct.offerEnabled && selectedProduct.offerPrice ? (
-                            <>
-                              <span className="font-bold text-emerald-700">
-                                ₹{selectedProduct.offerPrice}
-                              </span>{" "}
-                              <span className="line-through text-slate-400">
-                                ₹{selectedProduct.price}
-                              </span>
-                            </>
-                          ) : (
-                            <span className="font-bold text-slate-900">
-                              ₹{selectedProduct.price}
-                            </span>
-                          )}
-                          {selectedProduct.unit ? ` / ${selectedProduct.unit}` : ""}
-                        </p>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={handleClearSelectedProduct}
-                      className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-rose-50 hover:text-rose-700 text-slate-600 text-[11px] font-bold shrink-0 cursor-pointer"
-                    >
-                      Clear
-                    </button>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-2 border-t border-slate-100 text-[11px]">
-                    <div className="bg-slate-50 rounded-lg px-2.5 py-1.5">
-                      <span className="text-slate-400 font-semibold block">Firestore Product ID</span>
-                      <code className="font-mono font-bold text-slate-800 break-all">
-                        {selectedProduct.id}
-                      </code>
-                    </div>
-                    <div className="bg-slate-50 rounded-lg px-2.5 py-1.5">
-                      <span className="text-slate-400 font-semibold block">Product Slug</span>
-                      <code className="font-mono font-bold text-slate-800 break-all">
-                        {selectedProduct.slug || "Not set (uses Doc ID)"}
-                      </code>
-                    </div>
-                  </div>
-
-                  <div className="bg-emerald-50/70 border border-emerald-100 rounded-lg px-2.5 py-1.5 text-[11px] space-y-0.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-emerald-800">
-                        Generated Product HTTPS URL
-                      </span>
-                      {isManualClickOverride && (
-                        <button
-                          type="button"
-                          onClick={handleResetToProductUrl}
-                          className="text-[10px] font-bold text-emerald-700 underline cursor-pointer"
-                        >
-                          Use Generated URL
-                        </button>
-                      )}
-                    </div>
-                    <p className="font-mono text-emerald-900 break-all">
-                      {generatedSelectedProductUrl}
-                    </p>
-                    <p className="text-[10px] text-emerald-700">
-                      FCM payload includes <code className="font-mono">productId</code>,{" "}
-                      <code className="font-mono">productSlug</code>,{" "}
-                      <code className="font-mono">clickUrl</code> &amp;{" "}
-                      <code className="font-mono">webpush.fcmOptions.link</code>.
-                    </p>
-                  </div>
-                </div>
-              )}
-            </div>
-
             {/* Optional Image URL & Click URL */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
@@ -1218,7 +731,7 @@ export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
 
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Click URL {selectedProduct ? "(Auto-filled or Manual)" : "(Optional)"}
+                  Optional Click URL
                 </label>
                 <div className="relative">
                   <ExternalLink size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
@@ -1227,7 +740,7 @@ export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
                     value={clickUrl}
                     onChange={(e) => setClickUrl(e.target.value)}
                     onBlur={handleClickUrlBlur}
-                    placeholder={generatedSelectedProductUrl || "https://zypsomart.in or /orders"}
+                    placeholder="https://zypsomart.in or /orders"
                     className={`w-full pl-9 pr-3 py-2 rounded-xl border text-xs sm:text-sm outline-none focus:ring-2 focus:border-transparent ${
                       showClickUrlError
                         ? "border-rose-400 focus:ring-rose-500 bg-rose-50/30"
@@ -1343,7 +856,7 @@ export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
             </span>
           </div>
 
-          <div className="divide-y divide-slate-100 max-h-[760px] overflow-y-auto">
+          <div className="divide-y divide-slate-100 max-h-[680px] overflow-y-auto">
             {loadingData ? (
               <div className="p-8 text-center text-sm text-slate-500">
                 Loading notification history...
@@ -1380,24 +893,6 @@ export const PushNotificationsView: React.FC<PushNotificationsViewProps> = ({
                       <p className="text-xs text-slate-600 mt-1 whitespace-pre-line">
                         {item.message}
                       </p>
-                      {(item.productId || item.clickUrl) && (
-                        <div className="flex flex-wrap items-center gap-2 mt-1.5 text-[11px]">
-                          {item.productId && (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold">
-                              <Package size={11} />
-                              <span>
-                                {item.productName || item.productId}
-                              </span>
-                            </span>
-                          )}
-                          {item.clickUrl && (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 font-mono truncate max-w-full">
-                              <ExternalLink size={11} className="shrink-0" />
-                              <span className="truncate">{item.clickUrl}</span>
-                            </span>
-                          )}
-                        </div>
-                      )}
                     </div>
                     <button
                       type="button"

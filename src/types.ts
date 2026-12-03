@@ -44,7 +44,6 @@ export interface Order {
 
 export interface Product {
   id: string;
-  slug?: string;
   name: string;
   category: string;
   price: number;

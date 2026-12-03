@@ -18,9 +18,6 @@ import {
   verifyFirebaseBearerToken
 } from "./adminAuth.js";
 import {
-  DEFAULT_USER_APP_PRODUCT_ROUTE,
-  DEFAULT_USER_APP_URL,
-  buildProductDetailUrl,
   isValidFcmTokenFormat,
   normalizeAndValidateClickUrl,
   validatePushMediaUrl
@@ -45,28 +42,12 @@ export interface CustomerPushSummary {
   hasToken: boolean;
 }
 
-export interface PushProductSummary {
-  id: string;
-  slug?: string;
-  name: string;
-  category: string;
-  price: number;
-  offerPrice?: number;
-  offerEnabled?: boolean;
-  unit?: string;
-  imageUrl?: string;
-  isAvailable: boolean;
-}
-
 export interface PushCampaignRecord {
   id: string;
   title: string;
   message: string;
   imageUrl?: string;
   clickUrl?: string;
-  productId?: string;
-  productSlug?: string;
-  productName?: string;
   targetType: "all" | "selected";
   targetCustomerIds: string[];
   targetCustomerCount: number;
@@ -724,129 +705,16 @@ export async function loadCustomerDirectory(authHeader?: string): Promise<Custom
   return { customers, tokensByUid, allTokenRefs, warnings };
 }
 
-function getUserAppRoutingConfig(): { userAppUrl: string; routeTemplate: string } {
-  const rawUrl = String(
-    process.env.USER_APP_URL || process.env.VITE_USER_APP_URL || DEFAULT_USER_APP_URL
-  ).trim();
-  const routeTemplate =
-    String(
-      process.env.USER_APP_PRODUCT_ROUTE ||
-        process.env.VITE_USER_APP_PRODUCT_ROUTE ||
-        DEFAULT_USER_APP_PRODUCT_ROUTE
-    ).trim() || DEFAULT_USER_APP_PRODUCT_ROUTE;
-
-  const checked = normalizeAndValidateClickUrl(rawUrl);
-  let userAppUrl =
-    checked.valid && checked.value && !checked.isRelative
-      ? checked.value.replace(/\/+$/, "")
-      : DEFAULT_USER_APP_URL;
-
-  if (userAppUrl.startsWith("http://") && !userAppUrl.includes("localhost")) {
-    userAppUrl = "https://" + userAppUrl.slice("http://".length);
-  }
-
-  return { userAppUrl, routeTemplate };
-}
-
-function mapFirestoreDocToPushProduct(
-  id: string,
-  data: Record<string, any>
-): PushProductSummary | null {
-  const cleanId = String(id || "").trim();
-  const name = String(data.name || "").trim();
-  if (!cleanId || !name) return null;
-
-  const rawSlug =
-    typeof data.slug === "string" && data.slug.trim()
-      ? data.slug.trim()
-      : typeof data.productSlug === "string" && data.productSlug.trim()
-      ? data.productSlug.trim()
-      : undefined;
-
-  const rawImage = String(data.imageUrl || data.image || "").trim();
-  const validMedia = validatePushMediaUrl(rawImage);
-
-  const priceNum = Number(data.price);
-  const offerPriceNum = Number(data.offerPrice);
-  const hasValidOffer =
-    Boolean(data.isOffer) &&
-    data.offerEnabled !== false &&
-    Number.isFinite(offerPriceNum) &&
-    offerPriceNum > 0;
-
-  return {
-    id: cleanId,
-    ...(rawSlug ? { slug: rawSlug } : {}),
-    name,
-    category: String(data.category || "").trim(),
-    price: Number.isFinite(priceNum) ? priceNum : 0,
-    ...(hasValidOffer ? { offerPrice: offerPriceNum, offerEnabled: true } : {}),
-    ...(typeof data.unit === "string" && data.unit.trim() ? { unit: data.unit.trim() } : {}),
-    ...(validMedia.valid && validMedia.value ? { imageUrl: validMedia.value } : {}),
-    isAvailable: data.isAvailable !== false
-  };
-}
-
-export async function fetchProductByIdFromFirestore(
-  productId: string,
-  authHeader?: string
-): Promise<PushProductSummary | null> {
-  const cleanId = String(productId || "").trim();
-  if (!cleanId || cleanId.includes("/")) return null;
-
-  if (hasAdminServiceAccountCredentials()) {
-    const app = getFirebaseAdmin();
-    if (app) {
-      try {
-        const snap = await getFirestore(app).collection("products").doc(cleanId).get();
-        if (snap.exists) {
-          return mapFirestoreDocToPushProduct(snap.id, snap.data() || {});
-        }
-        return null;
-      } catch (err) {
-        console.warn(`[PushController] Admin product lookup notice for ${cleanId}:`, err);
-      }
-    }
-  }
-
-  try {
-    const url = `${FIRESTORE_REST_BASE}/products/${encodeURIComponent(cleanId)}?key=${FIREBASE_WEB_API_KEY}`;
-    const headers: Record<string, string> = {};
-    if (authHeader) headers["Authorization"] = authHeader;
-    const res = await fetch(url, { headers });
-    if (!res.ok) return null;
-    const json = await res.json();
-    const data = parseFirestoreRestFields(json.fields || {});
-    return mapFirestoreDocToPushProduct(cleanId, data);
-  } catch {
-    return null;
-  }
-}
-
 export function buildCustomerMulticastMessage(params: {
   tokens: string[];
   title: string;
   message: string;
   imageUrl?: string;
   clickUrl?: string;
-  productId?: string;
-  productSlug?: string;
   campaignId: string;
   sentAt: string;
 }): MulticastMessage {
-  const {
-    tokens,
-    title,
-    message,
-    imageUrl,
-    clickUrl,
-    productId,
-    productSlug,
-    campaignId,
-    sentAt
-  } = params;
-  const cleanProductId = typeof productId === "string" ? productId.trim() : "";
-  const cleanProductSlug = typeof productSlug === "string" ? productSlug.trim() : "";
+  const { tokens, title, message, imageUrl, clickUrl, campaignId, sentAt } = params;
   const targetLink = clickUrl || "/";
   // FCM Webpush fcmOptions.link strictly requires an HTTPS URL; relative paths are handled via data.url
   const httpsWebpushLink = clickUrl && clickUrl.startsWith("https://") ? clickUrl : undefined;
@@ -860,19 +728,11 @@ export function buildCustomerMulticastMessage(params: {
     },
     data: {
       type: "customer_broadcast",
-      ...(cleanProductId
-        ? {
-            action: "open_product",
-            productId: cleanProductId,
-            productSlug: cleanProductSlug
-          }
-        : {}),
       campaignId,
       title,
       body: message,
       url: targetLink,
       ...(clickUrl ? { clickUrl } : {}),
-      ...(httpsWebpushLink ? { link: httpsWebpushLink } : {}),
       ...(imageUrl ? { imageUrl } : {}),
       sentAt
     },
@@ -898,13 +758,6 @@ export function buildCustomerMulticastMessage(params: {
         data: {
           url: targetLink,
           ...(clickUrl ? { clickUrl } : {}),
-          ...(cleanProductId
-            ? {
-                action: "open_product",
-                productId: cleanProductId,
-                productSlug: cleanProductSlug
-              }
-            : {}),
           campaignId
         }
       },
@@ -1154,67 +1007,6 @@ export async function listPushCustomersController(
 }
 
 /**
- * GET /api/admin/push/products
- * Fetches real products from Firestore `products` collection (actual doc ID + optional slug)
- * for linking customer push notifications to product detail pages.
- */
-export async function listPushProductsController(
-  req: AuthenticatedAdminRequest,
-  res: Response
-): Promise<void> {
-  try {
-    const { userAppUrl, routeTemplate } = getUserAppRoutingConfig();
-    let rawDocs: FetchedDocItem[] = [];
-    let loadedViaAdmin = false;
-
-    if (hasAdminServiceAccountCredentials()) {
-      const app = getFirebaseAdmin();
-      if (app) {
-        try {
-          rawDocs = await fetchCollectionDocsAdmin(getFirestore(app), "products", 2000);
-          loadedViaAdmin = true;
-        } catch (err) {
-          console.warn("[PushController] Admin SDK products read notice:", err);
-        }
-      }
-    }
-
-    if (!loadedViaAdmin) {
-      const restRes = await fetchCollectionDocsRest("products", req.headers.authorization);
-      if (restRes.error) {
-        res.status(502).json({
-          success: false,
-          error: restRes.error
-        });
-        return;
-      }
-      rawDocs = restRes.docs;
-    }
-
-    const products: PushProductSummary[] = [];
-    for (const doc of rawDocs) {
-      const mapped = mapFirestoreDocToPushProduct(doc.id, doc.data);
-      if (mapped) products.push(mapped);
-    }
-
-    products.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
-
-    res.status(200).json({
-      success: true,
-      userAppUrl,
-      productRouteTemplate: routeTemplate,
-      products
-    });
-  } catch (err: any) {
-    console.error("[PushController] Error loading Firestore products:", err);
-    res.status(500).json({
-      success: false,
-      error: err?.message || "Failed to load Firestore products."
-    });
-  }
-}
-
-/**
  * POST /api/admin/push/send
  * Sends FCM HTTP v1 push notifications via Firebase Admin SDK using FIREBASE_SERVICE_ACCOUNT_JSON.
  */
@@ -1265,9 +1057,6 @@ export async function sendPushNotificationController(
       return;
     }
 
-    const requestedProductId =
-      typeof body.productId === "string" ? body.productId.trim() : "";
-
     if (targetType === "selected" && customerIds.length === 0) {
       res.status(400).json({
         success: false,
@@ -1292,42 +1081,6 @@ export async function sendPushNotificationController(
         error: "Firebase Admin SDK could not be initialized. Check FIREBASE_SERVICE_ACCOUNT_JSON."
       });
       return;
-    }
-
-    let linkedProduct: PushProductSummary | null = null;
-    let finalClickUrl = clickCheck.value || "";
-
-    if (requestedProductId) {
-      linkedProduct = await fetchProductByIdFromFirestore(
-        requestedProductId,
-        req.headers.authorization
-      );
-      if (!linkedProduct) {
-        res.status(400).json({
-          success: false,
-          error:
-            "Linked product was not found in Firestore products collection. Select an existing product."
-        });
-        return;
-      }
-
-      if (!finalClickUrl) {
-        const { userAppUrl, routeTemplate } = getUserAppRoutingConfig();
-        const generatedUrl = buildProductDetailUrl({
-          productId: linkedProduct.id,
-          productSlug: linkedProduct.slug,
-          baseUrl: userAppUrl,
-          routeTemplate
-        });
-        if (!generatedUrl) {
-          res.status(400).json({
-            success: false,
-            error: "Could not generate a valid HTTPS product detail URL."
-          });
-          return;
-        }
-        finalClickUrl = generatedUrl;
-      }
     }
 
     const { customers, tokensByUid, allTokenRefs } = await loadCustomerDirectory(req.headers.authorization);
@@ -1383,9 +1136,7 @@ export async function sendPushNotificationController(
         title,
         message,
         imageUrl: imageCheck.value || undefined,
-        clickUrl: finalClickUrl || undefined,
-        productId: linkedProduct?.id,
-        productSlug: linkedProduct?.slug,
+        clickUrl: clickCheck.value || undefined,
         campaignId,
         sentAt
       });
@@ -1429,14 +1180,7 @@ export async function sendPushNotificationController(
       title,
       message,
       ...(imageCheck.value ? { imageUrl: imageCheck.value } : {}),
-      ...(finalClickUrl ? { clickUrl: finalClickUrl } : {}),
-      ...(linkedProduct
-        ? {
-            productId: linkedProduct.id,
-            productName: linkedProduct.name,
-            ...(linkedProduct.slug ? { productSlug: linkedProduct.slug } : {})
-          }
-        : {}),
+      ...(clickCheck.value ? { clickUrl: clickCheck.value } : {}),
       targetType,
       targetCustomerIds: targetType === "selected" ? customerIds : [],
       targetCustomerCount,
