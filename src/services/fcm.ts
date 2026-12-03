@@ -1,6 +1,7 @@
 import { getMessaging, getToken, onMessage, isSupported } from "firebase/messaging";
 import { doc, setDoc, deleteDoc, serverTimestamp } from "firebase/firestore";
 import { app, db, auth } from "../firebase";
+import { adminFetch } from "../utils/adminApi";
 
 export interface FCMRegistrationResult {
   success: boolean;
@@ -85,13 +86,11 @@ export async function registerDeviceForNotifications(adminEmail?: string): Promi
   }
 
   try {
-    // 1. Request browser notification permission
     const permission = await Notification.requestPermission();
     if (permission !== "granted") {
       return { success: false, error: "Notification permission was denied by the browser." };
     }
 
-    // 2. Ensure Service Worker is registered
     let swReg: ServiceWorkerRegistration | undefined;
     if ("serviceWorker" in navigator) {
       swReg = await navigator.serviceWorker.ready.catch(() => undefined);
@@ -100,7 +99,6 @@ export async function registerDeviceForNotifications(adminEmail?: string): Promi
       }
     }
 
-    // 3. Obtain FCM Token
     const messaging = await getFCMInstance();
     if (!messaging) {
       return {
@@ -129,12 +127,10 @@ export async function registerDeviceForNotifications(adminEmail?: string): Promi
     }
 
     if (token) {
-      // 4. Save device token in localStorage
       localStorage.setItem("zypsomart_fcm_token", token);
       const deviceInfo = detectDeviceInfo();
-      const currentEmail = adminEmail || auth.currentUser?.email || "admin@zypsomart.com";
+      const currentEmail = adminEmail || auth.currentUser?.email || "";
 
-      // 5. Direct write to Firestore admin_device_tokens using authenticated client SDK
       try {
         const docId = btoa(token).replace(/[+/=]/g, "_").substring(0, 80);
         await setDoc(
@@ -150,13 +146,11 @@ export async function registerDeviceForNotifications(adminEmail?: string): Promi
           },
           { merge: true }
         );
-        console.log("[FCM] Registered device token in Firestore admin_device_tokens successfully.");
       } catch (fsErr) {
         console.warn("[FCM] Firestore token write notice:", fsErr);
       }
 
-      // 6. Also sync with server backend endpoint
-      await fetch("/api/admin/fcm-token", {
+      await adminFetch("/api/admin/fcm-token", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -186,14 +180,12 @@ export async function unregisterDeviceToken() {
   if (!token) return;
 
   try {
-    // 1. Direct delete from Firestore if authenticated
     try {
       const docId = btoa(token).replace(/[+/=]/g, "_").substring(0, 80);
       await deleteDoc(doc(db, "admin_device_tokens", docId));
     } catch {}
 
-    // 2. Also unregister on server
-    await fetch("/api/admin/fcm-token", {
+    await adminFetch("/api/admin/fcm-token", {
       method: "DELETE",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ token })
@@ -205,12 +197,10 @@ export async function unregisterDeviceToken() {
 }
 
 /**
- * Trigger Test Notification:
- * Title: 🚨 Zypsomart Test Notification
- * Body: FCM is working correctly.
+ * Trigger Test Notification
  */
 export async function triggerTestPushNotification(delaySeconds: number = 0) {
-  const response = await fetch("/api/admin/test-notification", {
+  const response = await adminFetch("/api/admin/test-notification", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ delaySeconds })

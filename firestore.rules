@@ -4,7 +4,27 @@ service cloud.firestore {
 
     // Helper functions
     function isSignedIn() {
-      return request.auth != null;
+      return request.auth != null &&
+        request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.admin == true ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (
+          request.auth.token.email is string &&
+          (
+            request.auth.token.email_verified == true ||
+            request.auth.token.firebase.sign_in_provider == 'password'
+          ) &&
+          request.auth.token.email in [
+            'admin@zypsomart.com',
+            'admin@zypso.com',
+            'sonkarrajeevkumar36@gmail.com'
+          ]
+        )
+      );
     }
 
     function isValidId(id) {
@@ -51,53 +71,157 @@ service cloud.firestore {
         (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
     }
 
-    // Central Shop Settings (shopSettings/store)
+    // Central Shop Settings (Public read for Storefront, Admin-only write)
     match /shopSettings/{settingId} {
       allow read: if true;
-      allow write: if isSignedIn();
+      allow write: if isAdmin();
     }
 
-    // Orders Collection
+    // Orders Collection (Owner read & signed-in create, Admin-only list/update/delete)
     match /orders/{orderId} {
-      allow read: if true;
-      allow create: if true;
-      allow update, delete: if isSignedIn();
+      allow get: if isAdmin() || (
+        isSignedIn() && (
+          resource.data.userId == request.auth.uid ||
+          resource.data.uid == request.auth.uid
+        )
+      );
+      allow list: if isAdmin() || (
+        isSignedIn() && (
+          resource.data.userId == request.auth.uid ||
+          resource.data.uid == request.auth.uid
+        )
+      );
+      allow create: if isSignedIn() && isValidId(orderId);
+      allow update, delete: if isAdmin() && isValidId(orderId);
     }
 
-    // Products
+    // Products (Public read for Storefront, Admin-only write)
     match /products/{productId} {
       allow read: if true;
-      allow write: if isSignedIn();
+      allow write: if isAdmin() && isValidId(productId);
     }
 
-    // Categories (Public read for Customer App, validated Admin write)
+    // Categories (Public read for Storefront, validated Admin-only write)
     match /categories/{categoryId} {
       allow read: if true;
-      allow create, update: if isSignedIn() && isValidId(categoryId) && isValidCategory(request.resource.data);
-      allow delete: if isSignedIn() && isValidId(categoryId);
+      allow create, update: if isAdmin() && isValidId(categoryId) && isValidCategory(request.resource.data);
+      allow delete: if isAdmin() && isValidId(categoryId);
     }
 
-    // Promotional Banners (Public read for Customer App, validated Admin write)
+    // Promotional Banners (Public read for Storefront, validated Admin-only write)
     match /banners/{bannerId} {
       allow read: if true;
-      allow create, update: if isSignedIn() && isValidId(bannerId) && isValidBanner(request.resource.data);
-      allow delete: if isSignedIn() && isValidId(bannerId);
+      allow create, update: if isAdmin() && isValidId(bannerId) && isValidBanner(request.resource.data);
+      allow delete: if isAdmin() && isValidId(bannerId);
     }
 
-    // Admin Device Tokens & Notification Alerts
+    // Admin Device Tokens & Alerts (Strictly Admin-only)
     match /admin_device_tokens/{tokenId} {
-      allow read, write: if isSignedIn();
+      allow read, write: if isAdmin();
     }
 
     match /adminAlerts/{alertId} {
-      allow read, write: if isSignedIn();
+      allow read, write: if isAdmin();
     }
 
-    // Registered Users Collection
+    // Push Notification Campaign History (Strictly Admin-only)
+    match /notification_history/{campaignId} {
+      allow read, write: if isAdmin();
+    }
+
+    // Admin Allowlist Records & Server Security Collections
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && request.auth.uid == adminUid;
+      allow list, write: if false;
+    }
+
+    match /revoked_admin_sessions/{sid} {
+      allow read, write: if false;
+    }
+
+    match /security_audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // Registered Users & Customers Collections (Owner profile access or Admin; privilege escalation blocked)
     match /users/{userId} {
-      allow read: if isSignedIn();
-      allow create, update: if isSignedIn();
-      allow delete: if false;
+      allow get: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() || (
+        isSignedIn() &&
+        request.auth.uid == userId &&
+        !('role' in request.resource.data && request.resource.data.role == 'admin') &&
+        !('isAdmin' in request.resource.data && request.resource.data.isAdmin == true)
+      );
+      allow delete: if isAdmin();
+
+      // Multi-device customer FCM token & device subcollections
+      match /tokens/{tokenId} {
+        allow read, write: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
+      }
+      match /fcmTokens/{tokenId} {
+        allow read, write: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
+      }
+      match /fcm_tokens/{tokenId} {
+        allow read, write: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
+      }
+      match /devices/{deviceId} {
+        allow read, write: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
+      }
+    }
+
+    match /customers/{userId} {
+      allow get: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() || (
+        isSignedIn() &&
+        request.auth.uid == userId &&
+        !('role' in request.resource.data && request.resource.data.role == 'admin') &&
+        !('isAdmin' in request.resource.data && request.resource.data.isAdmin == true)
+      );
+      allow delete: if isAdmin();
+    }
+
+    function isTokenOwner(data) {
+      return isSignedIn() && (data.uid == request.auth.uid || data.userId == request.auth.uid);
+    }
+
+    // Customer FCM Token Collections (Owner writes own token, Admin reads/cleans up)
+    match /customer_tokens/{tokenId} {
+      allow read: if isAdmin() || isTokenOwner(resource.data);
+      allow create, update: if isAdmin() || isTokenOwner(request.resource.data);
+      allow delete: if isAdmin() || isTokenOwner(resource.data);
+    }
+
+    match /fcm_tokens/{tokenId} {
+      allow read: if isAdmin() || isTokenOwner(resource.data);
+      allow create, update: if isAdmin() || isTokenOwner(request.resource.data);
+      allow delete: if isAdmin() || isTokenOwner(resource.data);
+    }
+
+    match /user_tokens/{tokenId} {
+      allow read: if isAdmin() || isTokenOwner(resource.data);
+      allow create, update: if isAdmin() || isTokenOwner(request.resource.data);
+      allow delete: if isAdmin() || isTokenOwner(resource.data);
+    }
+
+    match /push_tokens/{tokenId} {
+      allow read: if isAdmin() || isTokenOwner(resource.data);
+      allow create, update: if isAdmin() || isTokenOwner(request.resource.data);
+      allow delete: if isAdmin() || isTokenOwner(resource.data);
+    }
+
+    match /device_tokens/{tokenId} {
+      allow read: if isAdmin() || isTokenOwner(resource.data);
+      allow create, update: if isAdmin() || isTokenOwner(request.resource.data);
+      allow delete: if isAdmin() || isTokenOwner(resource.data);
+    }
+
+    match /devices/{tokenId} {
+      allow read: if isAdmin() || isTokenOwner(resource.data);
+      allow create, update: if isAdmin() || isTokenOwner(request.resource.data);
+      allow delete: if isAdmin() || isTokenOwner(resource.data);
     }
 
     // Fallback deny for all other collections

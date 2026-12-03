@@ -38,6 +38,7 @@
       "description": "Store inventory product item with pricing and offer configuration",
       "type": "object",
       "properties": {
+        "slug": { "type": "string" },
         "name": { "type": "string" },
         "category": { "type": "string" },
         "price": { "type": "number" },
@@ -105,9 +106,36 @@
         "mobile": { "type": "string" },
         "email": { "type": "string" },
         "village": { "type": "string" },
+        "fcmToken": { "type": "string" },
+        "fcmTokens": { "type": "array", "description": "List of registered FCM device tokens for multi-device notifications" },
         "createdAt": { "type": "string" },
         "lastLoginAt": { "type": "string" }
       }
+    },
+    "NotificationHistory": {
+      "title": "Notification History",
+      "description": "Customer push notification broadcast log with delivery counts and invalid token cleanup metrics",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "imageUrl": { "type": "string" },
+        "clickUrl": { "type": "string" },
+        "productId": { "type": "string" },
+        "productSlug": { "type": "string" },
+        "productName": { "type": "string" },
+        "targetType": { "type": "string", "enum": ["all", "selected"] },
+        "targetCustomerCount": { "type": "number" },
+        "totalTokensTargeted": { "type": "number" },
+        "successCount": { "type": "number" },
+        "failureCount": { "type": "number" },
+        "invalidTokensRemoved": { "type": "number" },
+        "status": { "type": "string", "enum": ["sent", "partial", "failed"] },
+        "sentBy": { "type": "string" },
+        "sentAt": { "type": "string" }
+      },
+      "required": ["id", "title", "message", "targetType", "successCount", "failureCount", "sentAt"]
     }
   },
   "firestore": {
@@ -134,6 +162,10 @@
     "/users/{userId}": {
       "schema": "User",
       "description": "Registered user profiles synced with Firebase Authentication"
+    },
+    "/notification_history/{campaignId}": {
+      "schema": "NotificationHistory",
+      "description": "Admin-dispatched customer push notification campaign history and delivery reports"
     }
   }
 }

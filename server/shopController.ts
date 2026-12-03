@@ -1,30 +1,46 @@
 import { Request, Response } from "express";
 import fs from "fs";
 import path from "path";
-import { getApps } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
+import {
+  FIRESTORE_REST_BASE,
+  FIREBASE_WEB_API_KEY,
+  getFirebaseAdmin,
+  getSafeDataDir,
+  hasAdminServiceAccountCredentials
+} from "./firebaseAdmin.js";
+import type { AuthenticatedAdminRequest } from "./adminAuth.js";
 
-const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || "zypso-mart-cd989";
-const FIRESTORE_REST_BASE = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents`;
-const FIREBASE_API_KEY = "AIzaSyDxztzPoCTCzckaEsvupHJOyCHEhAxr9DU";
-const STATUS_FILE = path.join(process.cwd(), "shop_status.json");
+const ROOT_STATUS_FILE = path.join(process.cwd(), "shop_status.json");
+
+function getStatusFilePath(): string {
+  if (fs.existsSync(ROOT_STATUS_FILE)) {
+    try {
+      fs.accessSync(ROOT_STATUS_FILE, fs.constants.W_OK);
+      return ROOT_STATUS_FILE;
+    } catch {}
+  }
+  return path.join(getSafeDataDir(), "shop_status.json");
+}
 
 // Load persistent shop status from disk
 function loadStatusFromDisk() {
-  try {
-    if (fs.existsSync(STATUS_FILE)) {
-      const content = fs.readFileSync(STATUS_FILE, "utf8");
-      const parsed = JSON.parse(content);
-      if (typeof parsed.isOpen === "boolean") {
-        return {
-          isOpen: parsed.isOpen,
-          updatedAt: parsed.updatedAt || new Date().toISOString(),
-          updatedBy: parsed.updatedBy || "system"
-        };
+  for (const candidate of [path.join(getSafeDataDir(), "shop_status.json"), ROOT_STATUS_FILE]) {
+    try {
+      if (fs.existsSync(candidate)) {
+        const content = fs.readFileSync(candidate, "utf8");
+        const parsed = JSON.parse(content);
+        if (typeof parsed.isOpen === "boolean") {
+          return {
+            isOpen: parsed.isOpen,
+            updatedAt: parsed.updatedAt || new Date().toISOString(),
+            updatedBy: parsed.updatedBy || "system"
+          };
+        }
       }
+    } catch (e) {
+      console.warn("[ShopController] Error reading shop status file:", e);
     }
-  } catch (e) {
-    console.warn("[ShopController] Error reading shop_status.json:", e);
   }
   return {
     isOpen: true,
@@ -38,7 +54,7 @@ let shopStatusCache = loadStatusFromDisk();
 
 function saveStatusToDisk() {
   try {
-    fs.writeFileSync(STATUS_FILE, JSON.stringify(shopStatusCache, null, 2), "utf8");
+    fs.writeFileSync(getStatusFilePath(), JSON.stringify(shopStatusCache, null, 2), "utf8");
   } catch (err) {
     console.warn("[ShopController] Failed to write shop status to disk:", err);
   }
@@ -49,41 +65,30 @@ function saveStatusToDisk() {
  * Document: shopSettings/store
  */
 export async function getShopStatusController(req: Request, res: Response): Promise<void> {
-  try {
-    res.status(200).json({
-      success: true,
-      shopName: "Zypsomart",
-      isOpen: shopStatusCache.isOpen,
-      statusText: shopStatusCache.isOpen ? "OPEN" : "CLOSED",
-      updatedAt: shopStatusCache.updatedAt,
-      updatedBy: shopStatusCache.updatedBy
-    });
-  } catch (error: any) {
-    res.status(200).json({
-      success: true,
-      shopName: "Zypsomart",
-      isOpen: shopStatusCache.isOpen,
-      statusText: shopStatusCache.isOpen ? "OPEN" : "CLOSED",
-      updatedAt: shopStatusCache.updatedAt,
-      updatedBy: shopStatusCache.updatedBy
-    });
-  }
+  res.status(200).json({
+    success: true,
+    shopName: "Zypsomart",
+    isOpen: shopStatusCache.isOpen,
+    statusText: shopStatusCache.isOpen ? "OPEN" : "CLOSED",
+    updatedAt: shopStatusCache.updatedAt,
+    updatedBy: shopStatusCache.updatedBy
+  });
 }
 
 /**
  * Controller: Update Shop Status (Admin Open / Close)
  * Document: shopSettings/store
  */
-export async function updateShopStatusController(req: Request, res: Response): Promise<void> {
+export async function updateShopStatusController(req: AuthenticatedAdminRequest, res: Response): Promise<void> {
   try {
-    const { isOpen, updatedBy } = req.body;
+    const { isOpen } = req.body;
     if (typeof isOpen !== "boolean") {
       res.status(400).json({ success: false, error: "Missing or invalid 'isOpen' boolean parameter" });
       return;
     }
 
     const now = new Date().toISOString();
-    const adminUser = updatedBy || "admin@zypsomart.com";
+    const adminUser = req.adminUser?.email || "admin@zypsomart.com";
 
     // Update in-memory cache and save to disk immediately
     shopStatusCache = {
@@ -93,24 +98,25 @@ export async function updateShopStatusController(req: Request, res: Response): P
     };
     saveStatusToDisk();
 
-    // Attempt Firebase Admin SDK write if available
-    const apps = getApps();
-    if (apps.length > 0) {
-      try {
-        const adminDb = getFirestore(apps[0]!);
-        adminDb.collection("shopSettings").doc("store").set(
-          {
-            isOpen,
-            updatedAt: now,
-            updatedBy: adminUser
-          },
-          { merge: true }
-        ).catch(() => {});
-      } catch {}
+    // Attempt Firebase Admin SDK write if credentials are available
+    if (hasAdminServiceAccountCredentials()) {
+      const app = getFirebaseAdmin();
+      if (app) {
+        try {
+          await getFirestore(app).collection("shopSettings").doc("store").set(
+            {
+              isOpen,
+              updatedAt: now,
+              updatedBy: adminUser
+            },
+            { merge: true }
+          );
+        } catch {}
+      }
     }
 
-    // Attempt Firestore REST endpoint gracefully
-    const url = `${FIRESTORE_REST_BASE}/shopSettings/store?updateMask.fieldPaths=isOpen&updateMask.fieldPaths=updatedAt&updateMask.fieldPaths=updatedBy&key=${FIREBASE_API_KEY}`;
+    // Attempt Firestore REST endpoint gracefully using admin bearer token
+    const url = `${FIRESTORE_REST_BASE}/shopSettings/store?updateMask.fieldPaths=isOpen&updateMask.fieldPaths=updatedAt&updateMask.fieldPaths=updatedBy&key=${FIREBASE_WEB_API_KEY}`;
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (req.headers.authorization) {
       headers["Authorization"] = req.headers.authorization;

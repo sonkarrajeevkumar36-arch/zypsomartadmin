@@ -5,7 +5,6 @@ import {
   GoogleAuthProvider,
   onAuthStateChanged,
   signOut,
-  createUserWithEmailAndPassword,
   User
 } from "firebase/auth";
 import {
@@ -70,7 +69,8 @@ import {
   ShoppingBag,
   Eye,
   EyeOff,
-  BarChart3
+  BarChart3,
+  Send
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import appLogo from "./assets/images/logo.png";
@@ -78,7 +78,14 @@ import { auth, db } from "./firebase";
 import { Order, Product, Category } from "./types";
 import { InvoiceModal } from "./components/InvoiceModal";
 import { AnalyticsView } from "./components/AnalyticsView";
+import { PushNotificationsView } from "./components/PushNotificationsView";
 import { alarmAudio } from "./utils/alarmAudio";
+import {
+  adminFetch,
+  clearAdminSessionToken,
+  setAdminSessionToken,
+  subscribeAdminAuthEvents
+} from "./utils/adminApi";
 import {
   registerDeviceForNotifications,
   unregisterDeviceToken,
@@ -171,69 +178,14 @@ export const isReturnOrder = (order: Order): boolean => {
   );
 };
 
-// 12-Hour PIN Security Verification Configuration
-const PIN_VERIFICATION_DURATION = 12 * 60 * 60 * 1000; // 12 hours in milliseconds
-const inMemoryPinVerifiedMap: Record<string, number> = {};
-
-function getPinVerificationKey(userId: string): string {
-  return `zypsomart_pin_verified_${userId}`;
-}
-
-function checkIsPinVerified(userId: string): boolean {
-  if (typeof window === "undefined" || !userId) return false;
-  try {
-    const raw = localStorage.getItem(getPinVerificationKey(userId));
-    if (raw) {
-      const data = JSON.parse(raw);
-      if (data && typeof data.verifiedAt === "number") {
-        const elapsed = Date.now() - data.verifiedAt;
-        if (elapsed >= 0 && elapsed < PIN_VERIFICATION_DURATION) {
-          return true;
-        }
-      }
-    }
-  } catch {
-    // Fallback to in-memory map if localStorage is restricted (e.g. third-party iframe)
-  }
-  const memVerifiedAt = inMemoryPinVerifiedMap[userId];
-  if (typeof memVerifiedAt === "number") {
-    const elapsed = Date.now() - memVerifiedAt;
-    return elapsed >= 0 && elapsed < PIN_VERIFICATION_DURATION;
-  }
-  return false;
-}
-
-function savePinVerification(userId: string): void {
-  if (typeof window === "undefined" || !userId) return;
-  const now = Date.now();
-  inMemoryPinVerifiedMap[userId] = now;
-  try {
-    const record = {
-      verifiedAt: now,
-      vToken: btoa(`${userId}:${now}`)
-    };
-    localStorage.setItem(getPinVerificationKey(userId), JSON.stringify(record));
-  } catch (e) {
-    console.warn("Could not save PIN verification to localStorage:", e);
-  }
-}
-
-function clearPinVerification(userId?: string): void {
+// Remove any legacy client-side PIN bypass keys if present in localStorage
+function purgeLegacyPinStorage(): void {
   if (typeof window === "undefined") return;
-  if (userId) {
-    delete inMemoryPinVerifiedMap[userId];
-  } else {
-    Object.keys(inMemoryPinVerifiedMap).forEach((key) => delete inMemoryPinVerifiedMap[key]);
-  }
   try {
-    if (userId) {
-      localStorage.removeItem(getPinVerificationKey(userId));
-    } else {
-      for (let i = localStorage.length - 1; i >= 0; i--) {
-        const key = localStorage.key(i);
-        if (key && key.startsWith("zypsomart_pin_verified_")) {
-          localStorage.removeItem(key);
-        }
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith("zypsomart_pin_verified_")) {
+        localStorage.removeItem(key);
       }
     }
   } catch {}
@@ -538,7 +490,9 @@ function AdminDashboard() {
     }
   });
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<"orders" | "products" | "offers" | "analytics">("orders");
+  const [activeTab, setActiveTab] = useState<
+    "orders" | "products" | "offers" | "analytics" | "notifications"
+  >("orders");
   const [user, setUser] = useState<User | null>(null);
 
   // Scalable pagination limit for real-time orders (defaults to 100 recent orders)
@@ -555,9 +509,10 @@ function AdminDashboard() {
   const [authError, setAuthError] = useState("");
   const [authLoading, setAuthLoading] = useState(false);
 
-  // PIN Verification states (Default PIN: "6823")
+  // Server-verified PIN states
   const [pin, setPin] = useState("");
   const [pinError, setPinError] = useState("");
+  const [pinLoading, setPinLoading] = useState(false);
   const [isPinVerified, setIsPinVerified] = useState(false);
 
   // Dashboard notification and banner error state
@@ -687,6 +642,8 @@ function AdminDashboard() {
 
   // Official Tax Invoice Modal state
   const [selectedOrderForInvoice, setSelectedOrderForInvoice] = useState<Order | null>(null);
+  // View Order Items Modal state
+  const [selectedOrderForItems, setSelectedOrderForItems] = useState<Order | null>(null);
 
   // Filter & Search states with 200ms input debouncing for smooth typing & zero lag
   const [statusFilter, setStatusFilter] = useState("all");
@@ -860,7 +817,7 @@ function AdminDashboard() {
     setNotificationPermissionState(getNotificationPermission());
 
     // Fetch registered device count from backend
-    fetch("/api/admin/alarm-status")
+    adminFetch("/api/admin/alarm-status")
       .then((r) => r.json())
       .then((data) => {
         if (data && data.registeredDevices !== undefined) {
@@ -969,7 +926,7 @@ function AdminDashboard() {
     setNewOrderAlert(testOrder);
 
     try {
-      await fetch("/api/admin/test-alarm", { method: "POST" });
+      await adminFetch("/api/admin/test-alarm", { method: "POST" });
     } catch (e) {
       console.warn("[Test Alarm] FCM test trigger notice:", e);
     }
@@ -987,7 +944,7 @@ function AdminDashboard() {
             ? "✓ Device registered! Mobile & laptop background push alerts active."
             : "✓ Notifications enabled! In-app siren & alerts active."
         );
-        fetch("/api/admin/alarm-status")
+        adminFetch("/api/admin/alarm-status")
           .then((r) => r.json())
           .then((d) => {
             if (d.registeredDevices !== undefined) setAlarmDevicesCount(d.registeredDevices);
@@ -1177,34 +1134,99 @@ function AdminDashboard() {
     e.currentTarget.src = FALLBACK_IMAGE;
   };
 
-  // Auth state subscriber (mounted once so pagination changes don't re-subscribe auth)
+  // Auth state subscriber + strict backend admin authorization & session check
   useEffect(() => {
-    const authUnsub = onAuthStateChanged(auth, (currentUser) => {
-      setUser(currentUser);
-      setAuthReady(true);
+    purgeLegacyPinStorage();
 
-      if (currentUser) {
-        const isVerified = checkIsPinVerified(currentUser.uid);
-        setIsPinVerified(isVerified);
-        setAuthError("");
-      } else {
+    const unsubEvents = subscribeAdminAuthEvents((evt) => {
+      if (evt.type === "pin_required") {
         setIsPinVerified(false);
+        setOrders([]);
+        if (evt.message) setPinError(evt.message);
+      } else if (evt.type === "unauthorized") {
+        setIsPinVerified(false);
+        setOrders([]);
+        setAuthError(evt.message || "Access denied. Authorized administrators only.");
+        signOut(auth).catch(() => {});
+      }
+    });
+
+    const authUnsub = onAuthStateChanged(auth, async (currentUser) => {
+      if (!currentUser) {
+        clearAdminSessionToken();
+        setUser(null);
+        setIsPinVerified(false);
+        setOrders([]);
         setLoading(false);
+        setAuthReady(true);
+        return;
+      }
+
+      try {
+        const idToken = await currentUser.getIdToken(true);
+        const sessionRes = await fetch("/api/admin/auth/session", {
+          method: "GET",
+          headers: { Authorization: `Bearer ${idToken}` },
+          credentials: "include"
+        });
+        const sessionData = await sessionRes.json().catch(() => ({}));
+
+        if (sessionRes.status === 403 || sessionData?.unauthorized) {
+          clearAdminSessionToken();
+          setIsPinVerified(false);
+          setOrders([]);
+          setUser(null);
+          setAuthError(
+            sessionData?.error ||
+              "Access denied. This account is not authorized to access Zypso Mart Admin."
+          );
+          setLoading(false);
+          setAuthReady(true);
+          await signOut(auth).catch(() => {});
+          return;
+        }
+
+        if (sessionRes.ok && sessionData?.authorized) {
+          setUser(currentUser);
+          setAuthError("");
+          if (sessionData.pinVerified && sessionData.sessionToken) {
+            setAdminSessionToken(sessionData.sessionToken);
+            setIsPinVerified(true);
+          } else {
+            clearAdminSessionToken();
+            setIsPinVerified(false);
+          }
+        } else {
+          clearAdminSessionToken();
+          setUser(null);
+          setIsPinVerified(false);
+          setAuthError(sessionData?.error || "Unable to verify admin authorization.");
+          await signOut(auth).catch(() => {});
+        }
+      } catch {
+        // Fail closed if backend verification fails
+        clearAdminSessionToken();
+        setUser(currentUser);
+        setIsPinVerified(false);
+      } finally {
+        setAuthReady(true);
       }
     });
 
     return () => {
+      unsubEvents();
       authUnsub();
     };
   }, []);
 
-  // Orders & Catalog synchronization tied to authenticated user and orderLimit
+  // Orders & Catalog synchronization strictly gated behind Firebase Admin auth + verified PIN session
   useEffect(() => {
-    if (!user) {
+    if (!user || !isPinVerified) {
       if (unsubscribeOrders.current) {
         unsubscribeOrders.current();
         unsubscribeOrders.current = null;
       }
+      setOrders([]);
       return;
     }
 
@@ -1219,15 +1241,15 @@ function AdminDashboard() {
         unsubscribeOrders.current = null;
       }
     };
-  }, [user?.uid, orderLimit]);
+  }, [user?.uid, isPinVerified, orderLimit]);
 
   // On-demand data loading: when switching to Products or Offers tab, verify freshness
   useEffect(() => {
-    if ((activeTab === "products" || activeTab === "offers") && user) {
+    if ((activeTab === "products" || activeTab === "offers") && user && isPinVerified) {
       fetchProducts(false);
       fetchCategories(false);
     }
-  }, [activeTab, user]);
+  }, [activeTab, user, isPinVerified]);
 
   // Optimized Product catalog fetcher: single getDocs read with server API fallback and localStorage caching
   const fetchProducts = async (force: boolean = false) => {
@@ -1400,7 +1422,7 @@ function AdminDashboard() {
         });
         if (uniqueMap["sgSmeNc2e7qYYuXuTna1"]) {
           deleteDoc(doc(db, "orders", "sgSmeNc2e7qYYuXuTna1")).catch(() => {});
-          fetch("/api/orders/sgSmeNc2e7qYYuXuTna1", { method: "DELETE" }).catch(() => {});
+          adminFetch("/api/orders/sgSmeNc2e7qYYuXuTna1", { method: "DELETE" }).catch(() => {});
           delete uniqueMap["sgSmeNc2e7qYYuXuTna1"];
         }
         setOrders(Object.values(uniqueMap));
@@ -1422,7 +1444,7 @@ function AdminDashboard() {
             });
             if (uniqueMap["sgSmeNc2e7qYYuXuTna1"]) {
               deleteDoc(doc(db, "orders", "sgSmeNc2e7qYYuXuTna1")).catch(() => {});
-              fetch("/api/orders/sgSmeNc2e7qYYuXuTna1", { method: "DELETE" }).catch(() => {});
+              adminFetch("/api/orders/sgSmeNc2e7qYYuXuTna1", { method: "DELETE" }).catch(() => {});
               delete uniqueMap["sgSmeNc2e7qYYuXuTna1"];
             }
             const uniqueOrders = Object.values(uniqueMap);
@@ -1461,7 +1483,7 @@ function AdminDashboard() {
                   setNewOrderAlert(latest);
 
                   // Trigger backend FCM push to notify mobile + laptop devices in background
-                  fetch("/api/admin/dispatch-alarm", {
+                  adminFetch("/api/admin/dispatch-alarm", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({
@@ -1550,7 +1572,7 @@ function AdminDashboard() {
       return "Password must be at least 6 characters long.";
     }
     if (code === "auth/email-already-in-use" || msg.includes("email-already-in-use")) {
-      return "Incorrect password for this email, or this account uses Google Sign-In. Please check your password or use Demo Admin.";
+      return "Incorrect password for this email, or this account uses Google Sign-In.";
     }
     if (code === "auth/wrong-password" || code === "auth/invalid-credential" || msg.includes("invalid-credential")) {
       return "Invalid email or password. Please double-check your credentials and try again.";
@@ -1572,20 +1594,20 @@ function AdminDashboard() {
     }
     if (code === "auth/unauthorized-domain" || msg.includes("unauthorized-domain")) {
       const host = typeof window !== "undefined" ? window.location.hostname : "this domain";
-      return `Google Sign-In is blocked on "${host}" because it is not listed in Firebase Authorized Domains. Add "${host}" in Firebase Console → Authentication → Settings → Authorized domains, or sign in with Email & Password / Demo Admin below.`;
+      return `Google Sign-In is blocked on "${host}" because it is not listed in Firebase Authorized Domains.`;
     }
     if (code === "auth/popup-blocked") {
-      return "Sign-in popup was blocked by your browser. Please allow popups or sign in with Email & Password below.";
+      return "Sign-in popup was blocked by your browser. Please allow popups or sign in with Email & Password.";
     }
     if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") {
-      return "Google sign-in popup was closed before finishing. Please try again or use Email & Password.";
+      return "Google sign-in popup was closed before finishing. Please try again.";
     }
     return msg || fallback;
   };
 
-  // Sign In with Email and Password (with auto-create fallback for new accounts)
+  // Sign In with Email and Password (strict sign-in only — never auto-registers new accounts)
   const performEmailSignIn = async (rawEmail: string, rawPassword: string) => {
-    const cleanEmail = rawEmail.trim();
+    const cleanEmail = rawEmail.trim().toLowerCase();
     if (!cleanEmail) {
       setAuthError("Please enter your email address.");
       return;
@@ -1602,23 +1624,41 @@ function AdminDashboard() {
     setAuthLoading(true);
     setAuthError("");
     try {
+      // Pre-check server login rate limit / temporary lockout
+      const limitCheck = await fetch("/api/admin/auth/login-status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "check", email: cleanEmail })
+      }).catch(() => null);
+
+      if (limitCheck && limitCheck.status === 429) {
+        const limitData = await limitCheck.json().catch(() => ({}));
+        setAuthError(
+          limitData.error || "Too many failed login attempts. Please wait before trying again."
+        );
+        return;
+      }
+
       await signInWithEmailAndPassword(auth, cleanEmail, rawPassword);
     } catch (err: any) {
-      if (
-        err?.code === "auth/user-not-found" ||
-        err?.code === "auth/invalid-credential" ||
-        err?.message?.includes("user-not-found") ||
-        err?.message?.includes("invalid-credential")
-      ) {
-        try {
-          await createUserWithEmailAndPassword(auth, cleanEmail, rawPassword);
-          return;
-        } catch (createErr: any) {
-          console.warn("[Auth] Create account fallback notice:", createErr);
-          setAuthError(formatFirebaseAuthError(createErr, "Failed to sign in"));
+      const failRes = await fetch("/api/admin/auth/login-status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "failure",
+          email: cleanEmail,
+          reason: err?.code || "invalid_credentials"
+        })
+      }).catch(() => null);
+
+      if (failRes) {
+        const failData = await failRes.json().catch(() => ({}));
+        if (failRes.status === 429 && failData?.error) {
+          setAuthError(failData.error);
           return;
         }
       }
+
       setAuthError(formatFirebaseAuthError(err, "Failed to sign in"));
     } finally {
       setAuthLoading(false);
@@ -1628,12 +1668,6 @@ function AdminDashboard() {
   const handleEmailSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     await performEmailSignIn(email, password);
-  };
-
-  const handleDemoAdminSignIn = async () => {
-    setEmail("admin@zypso.com");
-    setPassword("123456");
-    await performEmailSignIn("admin@zypso.com", "123456");
   };
 
   // Sign In with Google
@@ -1651,18 +1685,46 @@ function AdminDashboard() {
     }
   };
 
-  // PIN Verification check
-  const handlePinSubmit = (e: React.FormEvent) => {
+  // Server-verified PIN Verification check (with brute-force lockout)
+  const handlePinSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (pin === "6823") {
-      if (user) {
-        savePinVerification(user.uid);
+    if (pinLoading || !auth.currentUser) return;
+
+    const cleanPin = pin.trim();
+    if (!cleanPin) {
+      setPinError("Please enter your security PIN.");
+      return;
+    }
+
+    setPinLoading(true);
+    setPinError("");
+
+    try {
+      const idToken = await auth.currentUser.getIdToken();
+      const res = await fetch("/api/admin/auth/verify-pin", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`
+        },
+        credentials: "include",
+        body: JSON.stringify({ pin: cleanPin })
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.verified && data.sessionToken) {
+        setAdminSessionToken(data.sessionToken);
+        setIsPinVerified(true);
+        setPin("");
+        setPinError("");
+      } else {
+        setPin("");
+        setPinError(data.error || "Invalid security PIN. Please try again.");
       }
-      setIsPinVerified(true);
-      setPin("");
-      setPinError("");
-    } else {
-      setPinError("Invalid PIN. Please try again.");
+    } catch (err: any) {
+      setPinError(err?.message || "Unable to verify security PIN. Check connection.");
+    } finally {
+      setPinLoading(false);
     }
   };
 
@@ -1675,11 +1737,13 @@ function AdminDashboard() {
     setShowSignOutModal(false);
     setShowMobileDrawer(false);
     try {
-      if (user) {
-        clearPinVerification(user.uid);
-      }
+      await adminFetch("/api/admin/auth/logout", { method: "POST" }).catch(() => {});
+      clearAdminSessionToken();
+      purgeLegacyPinStorage();
       setIsPinVerified(false);
+      setOrders([]);
       setPin("");
+      setPinError("");
       alarmAudio.stopAlarm();
       setIsAlarmRinging(false);
       await unregisterDeviceToken().catch(() => {});
@@ -1690,40 +1754,63 @@ function AdminDashboard() {
     }
   };
 
-  // 12-Hour PIN Expiration Monitor: re-prompts for PIN after 12 hours
+  // Periodic server-side session & PIN expiry validation
   useEffect(() => {
     if (!user || !isPinVerified) return;
 
-    const checkPinExpiration = () => {
-      if (!checkIsPinVerified(user.uid)) {
-        console.log("[Security] 12-hour PIN verification window expired. Prompting PIN verification.");
-        setIsPinVerified(false);
-      }
+    const verifyServerSession = async () => {
+      try {
+        const res = await adminFetch("/api/admin/auth/session");
+        if (!res.ok) {
+          clearAdminSessionToken();
+          setIsPinVerified(false);
+          setOrders([]);
+          if (res.status === 403) {
+            await signOut(auth).catch(() => {});
+          }
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (!data?.pinVerified || !data?.authorized) {
+          clearAdminSessionToken();
+          setIsPinVerified(false);
+          setOrders([]);
+          setPinError("Your admin security session has expired. Please re-verify your PIN.");
+        }
+      } catch {}
     };
 
-    const interval = setInterval(checkPinExpiration, 30000); // Check every 30s
-    window.addEventListener("focus", checkPinExpiration);
-    window.addEventListener("visibilitychange", checkPinExpiration);
+    const interval = setInterval(verifyServerSession, 60000);
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        verifyServerSession();
+      }
+    };
+    window.addEventListener("focus", verifyServerSession);
+    document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
       clearInterval(interval);
-      window.removeEventListener("focus", checkPinExpiration);
-      window.removeEventListener("visibilitychange", checkPinExpiration);
+      window.removeEventListener("focus", verifyServerSession);
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, [user, isPinVerified]);
 
-  // Deep-link handler: when clicking closed-app FCM push notification with ?orderId=...&tab=orders
+  // Deep-link handler: only executes after admin authentication & server PIN verification
   useEffect(() => {
-    if (!isPinVerified) return;
+    if (!user || !isPinVerified) return;
     const params = new URLSearchParams(window.location.search);
     const orderIdParam = params.get("orderId");
     const tabParam = params.get("tab");
 
-    if (tabParam && ["orders", "products", "offers", "analytics", "settings"].includes(tabParam)) {
+    if (
+      tabParam &&
+      ["orders", "products", "offers", "analytics", "notifications", "settings"].includes(tabParam)
+    ) {
       setActiveTab(
         tabParam === "settings"
           ? "orders"
-          : (tabParam as "orders" | "products" | "offers" | "analytics")
+          : (tabParam as "orders" | "products" | "offers" | "analytics" | "notifications")
       );
     }
 
@@ -1731,7 +1818,6 @@ function AdminDashboard() {
       setActiveTab("orders");
       setStatusFilter("all");
       handleSetSearch(orderIdParam);
-      // Clean query parameter from address bar cleanly without page refresh
       const newUrl = window.location.pathname + (tabParam ? `?tab=${tabParam}` : "?tab=orders");
       window.history.replaceState({}, document.title, newUrl);
 
@@ -1740,7 +1826,7 @@ function AdminDashboard() {
         if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
       }, 500);
     }
-  }, [isPinVerified]);
+  }, [user, isPinVerified]);
 
   // Optimized Shop Status sync: cached in localStorage & disk, synced on mount + focus
   useEffect(() => {
@@ -1788,12 +1874,11 @@ function AdminDashboard() {
       localStorage.setItem("zypsomart_shop_is_open", nextIsOpen ? "true" : "false");
 
       // 2. Authoritative sync to backend API endpoint (persisted to disk & memory)
-      const res = await fetch("/api/shop/status", {
+      const res = await adminFetch("/api/shop/status", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          isOpen: nextIsOpen,
-          updatedBy: user?.email || "admin@zypsomart.com"
+          isOpen: nextIsOpen
         })
       });
 
@@ -1854,7 +1939,7 @@ function AdminDashboard() {
       await deleteDoc(doc(db, "orders", orderId));
 
       // 3. Backend server deletion
-      await fetch(`/api/orders/${encodeURIComponent(orderId)}`, {
+      await adminFetch(`/api/orders/${encodeURIComponent(orderId)}`, {
         method: "DELETE"
       }).catch(() => {});
 
@@ -1953,15 +2038,9 @@ function AdminDashboard() {
 
       // 1. Call the validated backend controller endpoint
       try {
-        const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => null) : null;
-        const headers: Record<string, string> = { "Content-Type": "application/json" };
-        if (idToken) {
-          headers["Authorization"] = `Bearer ${idToken}`;
-        }
-
-        const response = await fetch(`/api/orders/${encodeURIComponent(orderId)}/status`, {
+        const response = await adminFetch(`/api/orders/${encodeURIComponent(orderId)}/status`, {
           method: "POST",
-          headers,
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             status: normalizedTarget,
             notes:
@@ -2081,7 +2160,7 @@ function AdminDashboard() {
 
       // 3. Backend endpoint sync (status is preserved)
       try {
-        await fetch(`/api/orders/${encodeURIComponent(orderId)}/notes`, {
+        await adminFetch(`/api/orders/${encodeURIComponent(orderId)}/notes`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -2139,7 +2218,7 @@ function AdminDashboard() {
         });
       } catch (clientErr) {
         // Fallback to server API
-        await fetch(`/api/products/${encodeURIComponent(productId)}`, {
+        await adminFetch(`/api/products/${encodeURIComponent(productId)}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ isAvailable: nextStatus })
@@ -2382,15 +2461,13 @@ function AdminDashboard() {
 
       // Step 2: Server API write (updates disk persistence, memory cache, and server-side Firestore sync)
       try {
-        const authHeader = auth.currentUser ? `Bearer ${await auth.currentUser.getIdToken().catch(() => "")}` : undefined;
         const apiMethod = editingProduct ? "PUT" : "POST";
         const apiUrl = editingProduct ? `/api/products/${encodeURIComponent(finalProductId)}` : `/api/products`;
         
-        const res = await fetch(apiUrl, {
+        const res = await adminFetch(apiUrl, {
           method: apiMethod,
           headers: {
-            "Content-Type": "application/json",
-            ...(authHeader ? { Authorization: authHeader } : {})
+            "Content-Type": "application/json"
           },
           body: JSON.stringify(savedProduct)
         });
@@ -2420,7 +2497,7 @@ function AdminDashboard() {
           } catch (catErr) {
             console.warn("[Categories] Firestore addDoc notice:", catErr);
           }
-          fetch("/api/categories", {
+          adminFetch("/api/categories", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ name: resolvedCategory })
@@ -2526,7 +2603,7 @@ function AdminDashboard() {
       }
 
       // 2. Server API sync
-      await fetch(`/api/products/${encodeURIComponent(productId)}`, {
+      await adminFetch(`/api/products/${encodeURIComponent(productId)}`, {
         method: "DELETE"
       }).catch(() => {});
 
@@ -2609,7 +2686,7 @@ function AdminDashboard() {
       }
 
       // 2. Server API sync
-      await fetch(`/api/products/${encodeURIComponent(productForOffer.id)}/offer`, {
+      await adminFetch(`/api/products/${encodeURIComponent(productForOffer.id)}/offer`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(offerPayload)
@@ -2673,7 +2750,7 @@ function AdminDashboard() {
       }
 
       // 2. Server API sync
-      await fetch(`/api/products/${encodeURIComponent(productId)}/offer`, {
+      await adminFetch(`/api/products/${encodeURIComponent(productId)}/offer`, {
         method: "DELETE"
       }).catch(() => {});
 
@@ -2724,7 +2801,7 @@ function AdminDashboard() {
       }
 
       // 2. Server API sync
-      await fetch(`/api/products/${encodeURIComponent(productId)}`, {
+      await adminFetch(`/api/products/${encodeURIComponent(productId)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ offerEnabled: nextEnabled })
@@ -3100,7 +3177,7 @@ function AdminDashboard() {
                   if (authError) setAuthError("");
                 }}
                 className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 focus:border-transparent outline-none transition-all"
-                placeholder="admin@zypso.com"
+                placeholder="admin@yourstore.com"
                 required
               />
             </div>
@@ -3190,21 +3267,13 @@ function AdminDashboard() {
                 />
               </g>
             </svg>
-            <span>Sign Up / In with Google</span>
+            <span>Sign In with Google</span>
           </button>
 
-          <div className="mt-6 pt-5 border-t border-slate-100 text-center space-y-2.5">
-            <p className="text-xs text-slate-400 uppercase tracking-widest font-semibold">
-              Demo Account: admin@zypso.com / 123456
+          <div className="mt-6 pt-5 border-t border-slate-100 text-center">
+            <p className="text-[11px] text-slate-400 font-semibold tracking-wide">
+              Restricted to authorized Zypso Mart administrators only
             </p>
-            <button
-              type="button"
-              onClick={handleDemoAdminSignIn}
-              disabled={authLoading}
-              className="w-full py-2.5 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 text-xs font-bold transition-colors cursor-pointer"
-            >
-              Quick Sign In with Demo Admin
-            </button>
           </div>
         </div>
       </div>
@@ -3236,6 +3305,7 @@ function AdminDashboard() {
                 maxLength={4}
                 value={pin}
                 autoFocus
+                disabled={pinLoading}
                 onChange={(e) => {
                   setPin(e.target.value.replace(/\D/g, ""));
                   if (pinError) setPinError("");
@@ -3248,9 +3318,10 @@ function AdminDashboard() {
             {pinError && <p className="text-red-500 text-sm font-medium bg-red-50 py-2 px-3 rounded-lg border border-red-100">{pinError}</p>}
             <button
               type="submit"
-              className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-3.5 rounded-xl shadow-lg shadow-emerald-600/20 transition-all active:scale-95 cursor-pointer"
+              disabled={pinLoading}
+              className="w-full bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold py-3.5 rounded-xl shadow-lg shadow-emerald-600/20 transition-all active:scale-95 flex items-center justify-center gap-2 cursor-pointer"
             >
-              Verify PIN
+              {pinLoading ? <RefreshCcw className="animate-spin" size={20} /> : "Verify PIN"}
             </button>
           </form>
 
@@ -3390,6 +3461,20 @@ function AdminDashboard() {
             <div className="flex items-center gap-3">
               <BarChart3 size={19} />
               <span>Analytics</span>
+            </div>
+          </button>
+
+          <button
+            onClick={() => setActiveTab("notifications")}
+            className={`w-full flex items-center justify-between px-4 py-3 rounded-xl font-semibold transition-all cursor-pointer ${
+              activeTab === "notifications"
+                ? "bg-emerald-600 text-white shadow-md shadow-emerald-600/20"
+                : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+            }`}
+          >
+            <div className="flex items-center gap-3">
+              <Send size={19} />
+              <span>Push Notifications</span>
             </div>
           </button>
 
@@ -3557,6 +3642,8 @@ function AdminDashboard() {
                       ? "Offers & Deals"
                       : activeTab === "analytics"
                       ? "Analytics"
+                      : activeTab === "notifications"
+                      ? "Push Notifications"
                       : "Products"}
                   </h2>
                   <p className="text-[11px] sm:text-xs text-slate-500 truncate">
@@ -3566,6 +3653,8 @@ function AdminDashboard() {
                       ? "Special discounts, promotional prices & flash deals"
                       : activeTab === "analytics"
                       ? "Daily revenue, top-selling products & order volume trends"
+                      : activeTab === "notifications"
+                      ? "Customer push alerts & delivery tracking via FCM HTTP v1"
                       : "Inventory & stock availability"}
                   </p>
                 </div>
@@ -3621,6 +3710,8 @@ function AdminDashboard() {
                       ? "Search offers or category..."
                       : activeTab === "analytics"
                       ? "Filter top-selling products..."
+                      : activeTab === "notifications"
+                      ? "Search customers or history..."
                       : "Search products..."
                   }
                   value={searchInput}
@@ -5151,6 +5242,23 @@ function AdminDashboard() {
 
                     <button
                       onClick={() => {
+                        setActiveTab("notifications");
+                        setShowMobileDrawer(false);
+                      }}
+                      className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-bold text-xs transition-all cursor-pointer ${
+                        activeTab === "notifications"
+                          ? "bg-emerald-600 text-white shadow-md shadow-emerald-600/20"
+                          : "text-slate-700 hover:bg-slate-100"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <Send size={18} />
+                        <span>Push Notifications</span>
+                      </div>
+                    </button>
+
+                    <button
+                      onClick={() => {
                         setShowAlarmSettingsModal(true);
                         setShowMobileDrawer(false);
                       }}
@@ -5512,6 +5620,220 @@ function AdminDashboard() {
                 onNotify={showNotification}
               />
             )}
+          </AnimatePresence>
+
+          {/* View Order Items Modal */}
+          <AnimatePresence>
+            {selectedOrderForItems && (() => {
+              const modalItems = Array.isArray(selectedOrderForItems.items)
+                ? selectedOrderForItems.items
+                : [];
+              const totalUnits = modalItems.reduce(
+                (sum, item) => sum + Math.max(0, Number(item?.qty || 1)),
+                0
+              );
+              const itemsSubtotal = modalItems.reduce(
+                (sum, item) =>
+                  sum + Math.max(0, Number(item?.price || 0)) * Math.max(0, Number(item?.qty || 1)),
+                0
+              );
+
+              return (
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  onClick={() => setSelectedOrderForItems(null)}
+                  className="fixed inset-0 z-[205] flex items-center justify-center p-3 sm:p-4 bg-black/60 backdrop-blur-sm"
+                >
+                  <motion.div
+                    initial={{ scale: 0.96, y: 12, opacity: 0 }}
+                    animate={{ scale: 1, y: 0, opacity: 1 }}
+                    exit={{ scale: 0.96, y: 12, opacity: 0 }}
+                    onClick={(e) => e.stopPropagation()}
+                    className="bg-white rounded-2xl sm:rounded-3xl shadow-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden border border-slate-200"
+                  >
+                    {/* Modal Header */}
+                    <div className="px-5 py-4 sm:px-6 sm:py-5 border-b border-slate-200 bg-slate-50/80 flex items-start justify-between gap-4 shrink-0">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2.5 flex-wrap">
+                          <span className="text-xs font-mono font-bold text-slate-800 bg-white border border-slate-200 px-2.5 py-0.5 rounded-md tabular-nums">
+                            #{selectedOrderForItems.id.slice(-6).toUpperCase()}
+                          </span>
+                          <span className="text-xs font-medium text-slate-500 tabular-nums">
+                            {formatFullDateTime(selectedOrderForItems.createdAt)}
+                          </span>
+                        </div>
+                        <h3 className="text-lg sm:text-xl font-extrabold text-slate-900 tracking-tight mt-1.5">
+                          Order Items & Summary
+                        </h3>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          {selectedOrderForItems.customerName} · {modalItems.length} line items · {totalUnits} units
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedOrderForItems(null)}
+                        aria-label="Close order items"
+                        className="p-2 rounded-xl hover:bg-slate-200/70 text-slate-500 hover:text-slate-800 transition-colors cursor-pointer shrink-0"
+                      >
+                        <X size={18} />
+                      </button>
+                    </div>
+
+                    {/* Modal Body */}
+                    <div className="p-5 sm:p-6 overflow-y-auto flex-1 space-y-5">
+                      {/* Customer & Delivery Snapshot */}
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-50 rounded-xl p-3.5 border border-slate-200/80 text-xs">
+                        <div>
+                          <span className="text-[11px] font-semibold text-slate-400 block mb-0.5">
+                            Customer Phone
+                          </span>
+                          <a
+                            href={`tel:${selectedOrderForItems.customerPhone}`}
+                            className="font-bold text-emerald-700 hover:underline tabular-nums"
+                          >
+                            {selectedOrderForItems.customerPhone || "N/A"}
+                          </a>
+                        </div>
+                        <div>
+                          <span className="text-[11px] font-semibold text-slate-400 block mb-0.5">
+                            Payment Method
+                          </span>
+                          <span className="font-bold text-slate-800">
+                            {selectedOrderForItems.paymentMethod || "N/A"}
+                          </span>
+                        </div>
+                        <div className="sm:col-span-3 pt-2 border-t border-slate-200/70">
+                          <span className="text-[11px] font-semibold text-slate-400 block mb-0.5">
+                            Delivery Address
+                          </span>
+                          <span className="text-slate-700 font-medium leading-relaxed">
+                            {selectedOrderForItems.customerAddress || "N/A"}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Itemized Table */}
+                      {modalItems.length === 0 ? (
+                        <div className="py-10 text-center border border-dashed border-slate-200 rounded-xl text-sm text-slate-500">
+                          No item details were attached to this order.
+                        </div>
+                      ) : (
+                        <div className="border border-slate-200 rounded-xl overflow-hidden">
+                          <table className="w-full text-left border-collapse">
+                            <thead>
+                              <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+                                <th className="py-2.5 px-3 sm:px-4">Item</th>
+                                <th className="py-2.5 px-3 text-right">Price</th>
+                                <th className="py-2.5 px-3 text-right">Qty</th>
+                                <th className="py-2.5 px-3 sm:px-4 text-right">Subtotal</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 text-xs">
+                              {modalItems.map((item, idx) => {
+                                const qty = Math.max(0, Number(item?.qty || 1));
+                                const unitPrice = Math.max(0, Number(item?.price || 0));
+                                const lineTotal = qty * unitPrice;
+                                const matchedProd = products.find(
+                                  (p) =>
+                                    p.name.trim().toLowerCase() ===
+                                    String(item?.name || "").trim().toLowerCase()
+                                );
+                                const imgSrc = matchedProd?.imageUrl || matchedProd?.image || "";
+
+                                return (
+                                  <tr key={idx} className="hover:bg-slate-50/70 transition-colors">
+                                    <td className="py-3 px-3 sm:px-4">
+                                      <div className="flex items-center gap-3">
+                                        <div className="w-10 h-10 rounded-lg bg-slate-100 border border-slate-200/80 flex items-center justify-center shrink-0 overflow-hidden">
+                                          {imgSrc ? (
+                                            <img
+                                              src={imgSrc}
+                                              alt={item.name}
+                                              onError={handleImgError}
+                                              className="w-full h-full object-cover"
+                                              referrerPolicy="no-referrer"
+                                            />
+                                          ) : (
+                                            <Package size={16} className="text-slate-400" />
+                                          )}
+                                        </div>
+                                        <div className="min-w-0">
+                                          <p className="font-bold text-slate-900 leading-snug">
+                                            {item.name}
+                                          </p>
+                                          <p className="text-[11px] text-slate-400">
+                                            {matchedProd?.category || "Order Item"}
+                                            {matchedProd?.unit ? ` · ${matchedProd.unit}` : ""}
+                                          </p>
+                                        </div>
+                                      </div>
+                                    </td>
+                                    <td className="py-3 px-3 text-right text-slate-600 tabular-nums whitespace-nowrap">
+                                      ₹{unitPrice.toLocaleString("en-IN")}
+                                    </td>
+                                    <td className="py-3 px-3 text-right font-bold text-slate-800 tabular-nums whitespace-nowrap">
+                                      ×{qty}
+                                    </td>
+                                    <td className="py-3 px-3 sm:px-4 text-right font-extrabold text-slate-900 tabular-nums whitespace-nowrap">
+                                      ₹{lineTotal.toLocaleString("en-IN")}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      {(selectedOrderForItems.notes || selectedOrderForItems.customerNotes) && (
+                        <div className="text-xs bg-amber-50/80 px-3.5 py-2.5 rounded-xl border border-amber-200/80 text-slate-700">
+                          <span className="font-bold text-amber-800 block mb-0.5">
+                            Customer Instructions
+                          </span>
+                          <span>
+                            {selectedOrderForItems.notes || selectedOrderForItems.customerNotes}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Modal Footer */}
+                    <div className="px-5 py-4 sm:px-6 border-t border-slate-200 bg-slate-50/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0">
+                      <div className="flex items-baseline gap-3">
+                        <span className="text-xs font-semibold text-slate-500">Order Total</span>
+                        <span className="text-xl font-black text-emerald-700 tabular-nums">
+                          ₹{(selectedOrderForItems.total || itemsSubtotal || 0).toLocaleString("en-IN")}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const target = selectedOrderForItems;
+                            setSelectedOrderForItems(null);
+                            setSelectedOrderForInvoice(target);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 bg-white hover:bg-slate-100 text-slate-700 font-bold text-xs rounded-xl border border-slate-200 transition-colors cursor-pointer"
+                        >
+                          <FileText size={14} />
+                          <span>Open Invoice</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedOrderForItems(null)}
+                          className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-xl transition-colors cursor-pointer"
+                        >
+                          Done
+                        </button>
+                      </div>
+                    </div>
+                  </motion.div>
+                </motion.div>
+              );
+            })()}
           </AnimatePresence>
 
           {/* Admin Alarm & Notification Settings Modal */}
@@ -5921,175 +6243,246 @@ function AdminDashboard() {
                             : "border-slate-200"
                         }`}
                       >
-                        <div className="p-5">
+                        <div className="p-5 sm:p-6 space-y-4">
                           {/* Order Card Header */}
-                          <div className="flex justify-between items-start mb-3 pb-3 border-b border-slate-100">
-                            <div>
-                              <div className="flex items-center gap-2 mb-1">
-                                <span className="text-xs font-mono font-black text-slate-500 bg-slate-100 px-2 py-0.5 rounded-md uppercase">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3.5 border-b border-slate-100">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="text-xs font-mono font-bold text-slate-800 bg-slate-100 border border-slate-200/80 px-2.5 py-0.5 rounded-md uppercase tabular-nums">
                                   #{order.id.slice(-6).toUpperCase()}
                                 </span>
 
+                                <span
+                                  className={`px-2.5 py-0.5 rounded-md text-[11px] font-bold tracking-tight border ${
+                                    currentStatus === "accepted"
+                                      ? "bg-emerald-50 text-emerald-800 border-emerald-200"
+                                      : currentStatus === "packaging"
+                                      ? "bg-amber-50 text-amber-800 border-amber-200"
+                                      : currentStatus === "on_the_way"
+                                      ? "bg-blue-50 text-blue-800 border-blue-200"
+                                      : currentStatus === "delivered"
+                                      ? "bg-emerald-50 text-emerald-800 border-emerald-300"
+                                      : currentStatus === "cancelled"
+                                      ? "bg-red-50 text-red-700 border-red-200"
+                                      : isReturn
+                                      ? isReturnApproved
+                                        ? "bg-emerald-50 text-emerald-800 border-emerald-200"
+                                        : isReturnRejected
+                                        ? "bg-slate-100 text-slate-700 border-slate-300"
+                                        : "bg-orange-50 text-orange-800 border-orange-200"
+                                      : "bg-amber-50 text-amber-800 border-amber-200"
+                                  }`}
+                                >
+                                  {isReturn
+                                    ? isReturnApproved
+                                      ? "Return Approved"
+                                      : isReturnRejected
+                                      ? "Return Rejected"
+                                      : "Return Requested"
+                                    : currentStatus === "packaging"
+                                    ? "Packaging"
+                                    : currentStatus === "on_the_way"
+                                    ? "On the Way"
+                                    : currentStatus === "delivered"
+                                    ? "Delivered"
+                                    : currentStatus === "accepted"
+                                    ? "Accepted"
+                                    : currentStatus === "cancelled"
+                                    ? "Cancelled"
+                                    : "Pending"}
+                                </span>
+
                                 {!isReturn && !isPending && isRecent && (
-                                  <span className="bg-emerald-500 text-white text-[9px] font-extrabold px-1.5 py-0.5 rounded uppercase tracking-wider shrink-0">
-                                    RECENT
+                                  <span className="text-[11px] font-semibold text-emerald-700">
+                                    · New
                                   </span>
                                 )}
                               </div>
 
-                              <p className="text-[11px] text-slate-400 font-medium">
+                              <p className="text-xs text-slate-500 mt-1 tabular-nums">
                                 {formatDate(order.createdAt)}
                               </p>
                             </div>
 
-                            {/* Badge & Action Buttons */}
-                            <div className="flex items-center justify-end gap-1.5 sm:gap-2 flex-wrap">
-                              <span
-                                className={`px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider shadow-xs ${
-                                  currentStatus === "accepted"
-                                    ? "bg-emerald-100 text-emerald-800 border border-emerald-300"
-                                    : currentStatus === "packaging"
-                                    ? "bg-amber-100 text-amber-800 border border-amber-300"
-                                    : currentStatus === "on_the_way"
-                                    ? "bg-blue-100 text-blue-800 border border-blue-300"
-                                    : currentStatus === "delivered"
-                                    ? "bg-emerald-100 text-emerald-800 border border-emerald-300 ring-2 ring-emerald-200"
-                                    : currentStatus === "cancelled"
-                                    ? "bg-red-100 text-red-800 border border-red-200/50"
-                                    : isReturn
-                                    ? isReturnApproved
-                                      ? "bg-emerald-100 text-emerald-800 border border-emerald-200/50"
-                                      : isReturnRejected
-                                      ? "bg-slate-200 text-slate-800 border border-slate-300"
-                                      : "bg-orange-100 text-orange-800 border border-orange-200/50"
-                                    : "bg-amber-100 text-amber-800 border border-amber-200/50"
-                                }`}
-                              >
-                                {isReturn
-                                  ? isReturnApproved
-                                    ? "RETURN APPROVED"
-                                    : isReturnRejected
-                                    ? "RETURN REJECTED"
-                                    : "RETURN REQUEST"
-                                  : currentStatus === "packaging"
-                                  ? "PACKAGING 📦"
-                                  : currentStatus === "on_the_way"
-                                  ? "ON THE WAY 🚚"
-                                  : currentStatus === "delivered"
-                                  ? "COMPLETED & DELIVERED ✅"
-                                  : currentStatus === "accepted"
-                                  ? "ORDER ACCEPTED"
-                                  : "PENDING (NEW)"}
-                              </span>
-
-                              {/* Invoice Option: View, Download & Print */}
+                            {/* Card Header Quick Actions */}
+                            <div className="flex items-center gap-1.5 flex-wrap shrink-0">
                               <button
+                                type="button"
+                                onClick={() => setSelectedOrderForItems(order)}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200/80 rounded-lg transition-colors cursor-pointer text-xs font-semibold border border-slate-200/80"
+                                title="View full itemized order details"
+                              >
+                                <Eye size={13} className="shrink-0" />
+                                <span>View Items</span>
+                              </button>
+
+                              <button
+                                type="button"
                                 onClick={() => setSelectedOrderForInvoice(order)}
-                                className="flex items-center gap-1 px-2.5 py-1 text-indigo-700 hover:text-white bg-indigo-50 hover:bg-indigo-600 rounded-lg transition-all cursor-pointer shrink-0 text-[11px] font-black border border-indigo-200 hover:border-indigo-600 shadow-2xs active:scale-95"
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-slate-700 hover:text-slate-900 bg-white hover:bg-slate-50 rounded-lg transition-colors cursor-pointer text-xs font-semibold border border-slate-200"
                                 title="View, Print & Download Official Tax Invoice"
                               >
-                                <FileText size={13} className="shrink-0 stroke-[2.5]" />
+                                <FileText size={13} className="shrink-0" />
                                 <span>Invoice</span>
                               </button>
 
-                              {/* Delete Order Button */}
                               <button
+                                type="button"
                                 onClick={() => setOrderToDelete(order)}
-                                className="flex items-center gap-1 px-2.5 py-1 text-red-600 hover:text-white bg-red-50 hover:bg-red-600 rounded-lg transition-all cursor-pointer shrink-0 text-[11px] font-black border border-red-200 hover:border-red-600 shadow-2xs active:scale-95"
+                                className="inline-flex items-center justify-center p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors cursor-pointer border border-transparent hover:border-red-200"
                                 title="Delete this order permanently"
+                                aria-label="Delete order"
                               >
-                                <Trash2 size={13} className="shrink-0 stroke-[2.5]" />
-                                <span>Delete</span>
+                                <Trash2 size={14} className="shrink-0" />
                               </button>
                             </div>
                           </div>
 
-                          {/* Customer Information */}
-                          <div className="space-y-1 mb-4">
-                            <h4 className="font-bold text-slate-900 text-base">
-                              {order.customerName}
-                            </h4>
-                            <div className="flex gap-2 text-xs">
-                              <span className="text-slate-400 font-medium shrink-0">Phone:</span>
-                              <a
-                                href={`tel:${order.customerPhone}`}
-                                className="text-emerald-600 hover:underline font-extrabold"
-                              >
-                                {order.customerPhone}
-                              </a>
+                          {/* Customer & Order Details Grid */}
+                          <div className="space-y-3">
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="min-w-0">
+                                <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+                                  Customer
+                                </p>
+                                <h4 className="font-extrabold text-slate-900 text-base truncate">
+                                  {order.customerName}
+                                </h4>
+                              </div>
+                              <div className="text-right shrink-0">
+                                <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+                                  Order Total
+                                </p>
+                                <p className="text-lg font-black text-emerald-700 tabular-nums leading-tight">
+                                  ₹{(order.total || 0).toLocaleString("en-IN")}
+                                </p>
+                              </div>
                             </div>
-                            <div className="flex gap-2 text-xs">
-                              <span className="text-slate-400 font-medium shrink-0">Address:</span>
-                              <span className="text-slate-600 leading-normal">
-                                {order.customerAddress}
-                              </span>
-                            </div>
-                            <div className="flex gap-2 text-xs">
-                              <span className="text-slate-400 font-medium shrink-0">Payment:</span>
-                              <span className="font-bold text-slate-700">
-                                {order.paymentMethod}
-                              </span>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-slate-50/80 rounded-xl p-3 border border-slate-200/70 text-xs">
+                              <div>
+                                <span className="text-[11px] font-medium text-slate-400 block">
+                                  Phone
+                                </span>
+                                <a
+                                  href={`tel:${order.customerPhone}`}
+                                  className="text-emerald-700 hover:underline font-bold tabular-nums"
+                                >
+                                  {order.customerPhone || "N/A"}
+                                </a>
+                              </div>
+                              <div>
+                                <span className="text-[11px] font-medium text-slate-400 block">
+                                  Payment
+                                </span>
+                                <span className="font-semibold text-slate-800">
+                                  {order.paymentMethod || "N/A"}
+                                </span>
+                              </div>
+                              <div className="sm:col-span-2 pt-2 border-t border-slate-200/70">
+                                <span className="text-[11px] font-medium text-slate-400 block">
+                                  Delivery Address
+                                </span>
+                                <span className="text-slate-700 leading-relaxed">
+                                  {order.customerAddress || "N/A"}
+                                </span>
+                              </div>
                             </div>
 
                             {(order.notes || order.customerNotes) && (
-                              <div className="mt-2 text-xs bg-amber-50 px-2.5 py-2 rounded-xl border border-amber-200/60 text-amber-800 flex flex-col gap-0.5 shadow-sm">
-                                <span className="font-extrabold text-[9px] uppercase tracking-wider text-amber-600/90">
-                                  Customer Notes / Instructions:
+                              <div className="text-xs bg-amber-50/80 px-3 py-2.5 rounded-xl border border-amber-200/70 text-slate-700">
+                                <span className="font-bold text-[11px] text-amber-800 block mb-0.5">
+                                  Customer Instructions
                                 </span>
-                                <span className="leading-snug text-slate-700">
+                                <span className="leading-snug">
                                   {order.notes || order.customerNotes}
                                 </span>
                               </div>
                             )}
 
                             {order.returnNotes && (
-                              <div className="mt-2 text-xs bg-orange-50 px-2.5 py-2 rounded-xl border border-orange-200/60 text-orange-800 flex flex-col gap-0.5 shadow-sm">
-                                <span className="font-extrabold text-[9px] uppercase tracking-wider text-orange-600/90">
-                                  Return Reason / Resolution Notes:
+                              <div className="text-xs bg-orange-50/80 px-3 py-2.5 rounded-xl border border-orange-200/70 text-slate-700">
+                                <span className="font-bold text-[11px] text-orange-800 block mb-0.5">
+                                  Return Reason / Resolution Notes
                                 </span>
-                                <span className="leading-snug text-slate-700">
+                                <span className="leading-snug">
                                   {order.returnNotes}
                                 </span>
                               </div>
                             )}
                           </div>
 
-                          {/* Items Breakdown */}
-                          <div className="bg-slate-50 rounded-xl p-3 border border-slate-100/80 mb-4">
-                            <p className="text-[10px] font-extrabold text-slate-400 uppercase tracking-widest mb-2">
-                              Order Items ({order.items?.length || 0})
-                            </p>
-                            <ul className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
-                              {order.items?.map((item, idx) => (
-                                <li
-                                  key={idx}
-                                  className="flex justify-between items-center text-xs"
-                                >
-                                  <span className="text-slate-700 font-medium">
-                                    {item.name}{" "}
-                                    <span className="text-slate-400 font-bold">x{item.qty}</span>
-                                  </span>
-                                  <span className="font-bold text-slate-900">
-                                    ₹{(item.price * item.qty).toLocaleString()}
-                                  </span>
-                                </li>
-                              ))}
-                            </ul>
-                            <div className="border-t border-slate-200/80 mt-2.5 pt-2.5 flex justify-between items-center text-sm">
-                              <span className="font-bold text-slate-800">Total Bill</span>
-                              <span className="text-lg font-black text-emerald-600 font-sans">
-                                ₹{(order.total || 0).toLocaleString()}
-                              </span>
+                          {/* Order Items Summary + View Items Feature */}
+                          <div className="rounded-xl border border-slate-200/90 overflow-hidden">
+                            <div className="bg-slate-50/90 px-3.5 py-2.5 border-b border-slate-200/70 flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 text-xs">
+                                <ShoppingBag size={14} className="text-slate-500 shrink-0" />
+                                <span className="font-bold text-slate-800">
+                                  Order Items
+                                </span>
+                                <span className="text-slate-500 tabular-nums">
+                                  ({order.items?.length || 0} items ·{" "}
+                                  {(order.items || []).reduce(
+                                    (sum, i) => sum + Math.max(0, Number(i?.qty || 1)),
+                                    0
+                                  )}{" "}
+                                  units)
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setSelectedOrderForItems(order)}
+                                className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700 hover:text-emerald-800 cursor-pointer shrink-0"
+                              >
+                                <Eye size={13} />
+                                <span>View All</span>
+                              </button>
                             </div>
+
+                            {order.items && order.items.length > 0 ? (
+                              <div className="divide-y divide-slate-100 bg-white">
+                                {order.items.slice(0, 3).map((item, idx) => (
+                                  <div
+                                    key={idx}
+                                    className="px-3.5 py-2 flex items-center justify-between gap-3 text-xs"
+                                  >
+                                    <div className="min-w-0 flex items-center gap-2">
+                                      <span className="font-mono text-[11px] text-slate-400 tabular-nums shrink-0">
+                                        {item.qty}×
+                                      </span>
+                                      <span className="text-slate-800 font-medium truncate">
+                                        {item.name}
+                                      </span>
+                                    </div>
+                                    <span className="font-bold text-slate-900 tabular-nums shrink-0">
+                                      ₹{(item.price * item.qty).toLocaleString("en-IN")}
+                                    </span>
+                                  </div>
+                                ))}
+                                {order.items.length > 3 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedOrderForItems(order)}
+                                    className="w-full px-3.5 py-2 text-center text-xs font-semibold text-emerald-700 hover:bg-emerald-50/70 transition-colors cursor-pointer"
+                                  >
+                                    + {order.items.length - 3} more items — View full order breakdown
+                                  </button>
+                                )}
+                              </div>
+                            ) : (
+                              <div className="px-3.5 py-3 text-xs text-slate-400 bg-white">
+                                No items listed
+                              </div>
+                            )}
                           </div>
 
                           {/* Order Status Stepper (Order Placed -> Accepted -> Packaging -> On the Way -> Delivered) */}
                           {!isReturn && currentStatus !== "cancelled" && (
-                            <div className="bg-slate-50/90 rounded-xl p-2.5 sm:p-3 border border-slate-100 mb-3 overflow-x-auto scrollbar-none">
+                            <div className="bg-slate-50/80 rounded-xl p-2.5 sm:p-3 border border-slate-200/70 overflow-x-auto scrollbar-none">
                               <div className="flex items-center justify-between relative px-2 min-w-[270px]">
                                 <div className="absolute top-3 left-6 right-6 h-1 -translate-y-1/2 bg-slate-200 -z-0 rounded-full" />
                                 <div
-                                  className="absolute top-3 left-6 h-1 -translate-y-1/2 bg-emerald-500 transition-all duration-500 -z-0 rounded-full"
+                                  className="absolute top-3 left-6 h-1 -translate-y-1/2 bg-emerald-600 transition-all duration-500 -z-0 rounded-full"
                                   style={{
                                     width:
                                       currentStatus === "pending"
@@ -6119,20 +6512,20 @@ function AdminDashboard() {
                                   return (
                                     <div key={step.key} className="flex flex-col items-center relative z-10 shrink-0">
                                       <div
-                                        className={`w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-black transition-all ${
+                                        className={`w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold tabular-nums transition-all ${
                                           isStepDone
-                                            ? "bg-emerald-600 text-white shadow-xs"
+                                            ? "bg-emerald-600 text-white"
                                             : isStepActive
-                                            ? "bg-emerald-600 text-white ring-4 ring-emerald-100 scale-110 font-bold"
+                                            ? "bg-emerald-600 text-white ring-4 ring-emerald-100 scale-110"
                                             : "bg-slate-200 text-slate-500"
                                         }`}
                                       >
                                         {isStepDone ? <Check size={11} strokeWidth={3} /> : step.num}
                                       </div>
                                       <span
-                                        className={`text-[8.5px] sm:text-[9px] mt-1 font-bold whitespace-nowrap ${
+                                        className={`text-[9px] mt-1 font-semibold whitespace-nowrap ${
                                           isStepActive
-                                            ? "text-emerald-700 font-extrabold"
+                                            ? "text-emerald-700 font-bold"
                                             : isStepDone
                                             ? "text-slate-700"
                                             : "text-slate-400"
@@ -6148,7 +6541,7 @@ function AdminDashboard() {
                           )}
 
                           {/* Action Buttons: Dynamic Next Sequential Status Button */}
-                          <div className="mt-2 pt-2.5 border-t border-slate-100 relative">
+                          <div className="pt-1 relative">
                             {isUpdating && (
                               <div className="absolute inset-0 bg-white/85 backdrop-blur-[1px] flex items-center justify-center z-20 rounded-xl">
                                 <RefreshCcw size={16} className="animate-spin text-emerald-600 mr-2" />
@@ -6168,10 +6561,10 @@ function AdminDashboard() {
                                       "Return Request Approved Successfully"
                                     )
                                   }
-                                  className={`col-span-2 flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl font-bold text-xs uppercase tracking-wider transition-all cursor-pointer min-h-[44px] ${
+                                  className={`col-span-2 flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl font-bold text-xs tracking-wide transition-all cursor-pointer min-h-[42px] ${
                                     isReturnApproved
                                       ? "bg-emerald-100 text-emerald-800 border border-emerald-200/50 cursor-not-allowed opacity-60"
-                                      : "bg-emerald-600 hover:bg-emerald-700 text-white shadow-md active:scale-[0.98]"
+                                      : "bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs active:scale-[0.98]"
                                   }`}
                                 >
                                   <CircleCheckBig size={15} className="shrink-0" />
@@ -6183,10 +6576,10 @@ function AdminDashboard() {
                                 <button
                                   disabled={isUpdating || isReturnRejected}
                                   onClick={() => setOrderToRejectReturn(order)}
-                                  className={`col-span-1 flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl font-bold text-xs uppercase tracking-wider transition-all cursor-pointer min-h-[44px] ${
+                                  className={`col-span-1 flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl font-bold text-xs tracking-wide transition-all cursor-pointer min-h-[42px] ${
                                     isReturnRejected
                                       ? "bg-red-100 text-red-800 border border-red-200/50 cursor-not-allowed opacity-60"
-                                      : "bg-red-600 hover:bg-red-700 text-white shadow-md active:scale-[0.98]"
+                                      : "bg-red-600 hover:bg-red-700 text-white shadow-xs active:scale-[0.98]"
                                   }`}
                                 >
                                   <CircleX size={15} className="shrink-0" />
@@ -6195,37 +6588,34 @@ function AdminDashboard() {
                               </div>
                             ) : currentStatus === "delivered" ? (
                               /* Completed & Delivered Order Card Banner */
-                              <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 flex items-center justify-between">
-                                <div className="flex items-center gap-2.5 text-emerald-800">
-                                  <div className="w-8 h-8 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-xs">
-                                    <CheckCheck size={18} className="stroke-[2.5]" />
+                              <div className="bg-emerald-50/90 border border-emerald-200 rounded-xl p-3 flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2.5 text-emerald-800 min-w-0">
+                                  <div className="w-8 h-8 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                                    <CheckCheck size={17} className="stroke-[2.5]" />
                                   </div>
-                                  <div>
-                                    <p className="text-xs font-black uppercase tracking-wide text-emerald-900">
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-bold text-emerald-950">
                                       Order Completed & Delivered
                                     </p>
-                                    <p className="text-[11px] text-emerald-700 font-medium">
-                                      {order.deliveredAt ? `Delivered on ${formatDate(order.deliveredAt)}` : "Moved to Completed Orders section"}
+                                    <p className="text-[11px] text-emerald-700 truncate">
+                                      {order.deliveredAt ? `Delivered ${formatDate(order.deliveredAt)}` : "Fulfillment completed"}
                                     </p>
                                   </div>
                                 </div>
-                                <span className="text-[10px] font-black uppercase px-2.5 py-1 bg-emerald-200/90 text-emerald-950 rounded-lg shadow-2xs">
-                                  Completed ✅
-                                </span>
                               </div>
                             ) : currentStatus === "cancelled" ? (
                               /* Cancelled Order Banner */
-                              <div className="bg-red-50 border border-red-200 rounded-xl p-3 flex items-center justify-between text-red-800">
-                                <div className="flex items-center gap-2.5">
+                              <div className="bg-red-50/90 border border-red-200 rounded-xl p-3 flex items-center justify-between text-red-800">
+                                <div className="flex items-center gap-2.5 min-w-0">
                                   <div className="w-8 h-8 rounded-lg bg-red-600 text-white flex items-center justify-center shrink-0">
-                                    <CircleX size={18} />
+                                    <CircleX size={17} />
                                   </div>
-                                  <div>
-                                    <p className="text-xs font-black uppercase tracking-wide text-red-900">
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-bold text-red-950">
                                       Order Cancelled
                                     </p>
-                                    <p className="text-[11px] text-red-700 font-medium">
-                                      {order.cancelledAt ? `Cancelled on ${formatDate(order.cancelledAt)}` : "Order was cancelled / rejected"}
+                                    <p className="text-[11px] text-red-700 truncate">
+                                      {order.cancelledAt ? `Cancelled ${formatDate(order.cancelledAt)}` : "Order was cancelled / rejected"}
                                     </p>
                                   </div>
                                 </div>
@@ -6244,10 +6634,10 @@ function AdminDashboard() {
                                         "Order Accepted Successfully"
                                       )
                                     }
-                                    className="flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl font-black text-xs uppercase tracking-wider bg-emerald-600 hover:bg-emerald-700 text-white shadow-md shadow-emerald-600/20 active:scale-[0.98] transition-all cursor-pointer min-h-[44px]"
+                                    className="flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl font-bold text-xs tracking-wide bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs active:scale-[0.98] transition-all cursor-pointer min-h-[42px]"
                                     title="Click to accept this new order (moves to step 2: Packaging)"
                                   >
-                                    <CircleCheckBig size={16} className="shrink-0 stroke-[2.5]" />
+                                    <CircleCheckBig size={15} className="shrink-0 stroke-[2.5]" />
                                     <span>Accept Order</span>
                                     <ChevronRight size={14} className="opacity-75" />
                                   </button>
@@ -6261,14 +6651,14 @@ function AdminDashboard() {
                                       handleUpdateOrderStatus(
                                         order.id,
                                         "packaging",
-                                        "Order Marked as Packaging 📦"
+                                        "Order Marked as Packaging"
                                       )
                                     }
-                                    className="flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl font-black text-xs uppercase tracking-wider bg-amber-500 hover:bg-amber-600 text-white shadow-md shadow-amber-500/20 active:scale-[0.98] transition-all cursor-pointer min-h-[44px]"
+                                    className="flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl font-bold text-xs tracking-wide bg-amber-500 hover:bg-amber-600 text-white shadow-xs active:scale-[0.98] transition-all cursor-pointer min-h-[42px]"
                                     title="Click to mark order as Packaging (moves to step 3: On the Way)"
                                   >
-                                    <Package size={16} className="shrink-0 stroke-[2.5]" />
-                                    <span>Packaging</span>
+                                    <Package size={15} className="shrink-0 stroke-[2.5]" />
+                                    <span>Mark as Packaging</span>
                                     <ChevronRight size={14} className="opacity-75" />
                                   </button>
                                 )}
@@ -6281,14 +6671,14 @@ function AdminDashboard() {
                                       handleUpdateOrderStatus(
                                         order.id,
                                         "on_the_way",
-                                        "Order Dispatched & On the Way 🚚"
+                                        "Order Dispatched & On the Way"
                                       )
                                     }
-                                    className="flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl font-black text-xs uppercase tracking-wider bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-600/20 active:scale-[0.98] transition-all cursor-pointer min-h-[44px]"
+                                    className="flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl font-bold text-xs tracking-wide bg-blue-600 hover:bg-blue-700 text-white shadow-xs active:scale-[0.98] transition-all cursor-pointer min-h-[42px]"
                                     title="Click to mark order as On the Way (moves to step 4: Delivered)"
                                   >
-                                    <Truck size={16} className="shrink-0 stroke-[2.5]" />
-                                    <span>On the Way</span>
+                                    <Truck size={15} className="shrink-0 stroke-[2.5]" />
+                                    <span>Dispatch Order</span>
                                     <ChevronRight size={14} className="opacity-75" />
                                   </button>
                                 )}
@@ -6301,14 +6691,14 @@ function AdminDashboard() {
                                       handleUpdateOrderStatus(
                                         order.id,
                                         "delivered",
-                                        "Order Marked as Delivered & Moved to Completed Orders ✅"
+                                        "Order Marked as Delivered & Moved to Completed Orders"
                                       )
                                     }
-                                    className="flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl font-black text-xs uppercase tracking-wider bg-emerald-600 hover:bg-emerald-700 text-white shadow-md shadow-emerald-600/20 active:scale-[0.98] transition-all cursor-pointer min-h-[44px]"
+                                    className="flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl font-bold text-xs tracking-wide bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs active:scale-[0.98] transition-all cursor-pointer min-h-[42px]"
                                     title="Click to mark order as Delivered (moves to Completed Orders section)"
                                   >
-                                    <CheckCheck size={17} className="shrink-0 stroke-[2.5]" />
-                                    <span>Delivered</span>
+                                    <CheckCheck size={16} className="shrink-0 stroke-[2.5]" />
+                                    <span>Mark Delivered</span>
                                     <ChevronRight size={14} className="opacity-75" />
                                   </button>
                                 )}
@@ -6317,7 +6707,7 @@ function AdminDashboard() {
                                 <button
                                   disabled={isUpdating}
                                   onClick={() => setOrderToCancel(order)}
-                                  className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl font-bold text-xs uppercase tracking-wider bg-slate-100 hover:bg-red-50 text-slate-600 hover:text-red-700 border border-slate-200 hover:border-red-200 transition-all cursor-pointer shrink-0 min-h-[44px] active:scale-[0.98]"
+                                  className="flex items-center justify-center gap-1.5 py-2.5 px-3.5 rounded-xl font-semibold text-xs bg-slate-100 hover:bg-red-50 text-slate-600 hover:text-red-700 border border-slate-200 hover:border-red-200 transition-all cursor-pointer shrink-0 min-h-[42px] active:scale-[0.98]"
                                   title="Cancel or reject this order"
                                 >
                                   <CircleX size={15} className="shrink-0 text-red-500" />
@@ -6328,15 +6718,14 @@ function AdminDashboard() {
                           </div>
 
                           {/* Internal Admin Note in Order Action Area */}
-                          <div className="mt-3 pt-2.5 border-t border-slate-100">
+                          <div className="pt-3 border-t border-slate-100">
                             <div className="flex items-center justify-between gap-2 mb-1.5">
-                              <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-                                <FileText size={12} className="text-emerald-600 shrink-0" />
-                                <span>Internal Admin Note</span>
+                              <span className="text-[11px] font-semibold text-slate-500">
+                                Internal Admin Note
                               </span>
                               {order.internalNotes && (
-                                <span className="text-[9px] font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200/50">
-                                  Saved Note
+                                <span className="text-[10px] font-semibold text-emerald-700">
+                                  Saved
                                 </span>
                               )}
                             </div>
@@ -6361,7 +6750,7 @@ function AdminDashboard() {
                                     handleSaveInternalNotes(order.id);
                                   }
                                 }}
-                                className="flex-1 min-w-0 px-3 py-1.5 sm:py-2 text-xs bg-slate-50 focus:bg-white border border-slate-200 focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 rounded-xl outline-none transition-all placeholder:text-slate-400 font-medium"
+                                className="flex-1 min-w-0 px-3 py-2 text-xs bg-slate-50 focus:bg-white border border-slate-200 focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 rounded-xl outline-none transition-all placeholder:text-slate-400 font-medium"
                               />
 
                               <button
@@ -6372,7 +6761,7 @@ function AdminDashboard() {
                                   (notesInput[order.id] !== undefined &&
                                     notesInput[order.id].trim() === (order.internalNotes || "").trim())
                                 }
-                                className="px-3 py-1.5 sm:py-2 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-100 text-white disabled:text-slate-400 font-black text-xs rounded-xl shadow-xs disabled:shadow-none transition-all cursor-pointer disabled:cursor-not-allowed shrink-0 flex items-center gap-1 active:scale-95"
+                                className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 disabled:bg-slate-100 text-white disabled:text-slate-400 font-semibold text-xs rounded-xl transition-all cursor-pointer disabled:cursor-not-allowed shrink-0 flex items-center gap-1.5 active:scale-95"
                                 title="Attach note without changing order status"
                               >
                                 {savingNotes[order.id] ? (
@@ -6738,6 +7127,11 @@ function AdminDashboard() {
               normalizeStatus={normalizeStatus}
               onRefresh={startOrdersSync}
               onNavigateToOrders={() => setActiveTab("orders")}
+            />
+          ) : activeTab === "notifications" ? (
+            <PushNotificationsView
+              searchQuery={searchQuery}
+              showNotification={showNotification}
             />
           ) : (
             /* TAB 2: PRODUCTS MANAGEMENT (With Offer Badges, Category Filter & Actions) */
@@ -7148,6 +7542,21 @@ function AdminDashboard() {
             className={activeTab === "analytics" ? "stroke-[2.5px]" : "stroke-2"}
           />
           <span className="text-[10px] mt-1">Analytics</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab("notifications")}
+          className={`flex flex-col items-center justify-center flex-1 py-1 min-h-[48px] transition-all cursor-pointer ${
+            activeTab === "notifications"
+              ? "text-emerald-600 font-extrabold"
+              : "text-slate-500 hover:text-slate-800 font-medium"
+          }`}
+        >
+          <Send
+            size={20}
+            className={activeTab === "notifications" ? "stroke-[2.5px]" : "stroke-2"}
+          />
+          <span className="text-[10px] mt-1">Push</span>
         </button>
 
         <button

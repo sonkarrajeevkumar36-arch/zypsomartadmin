@@ -1,13 +1,14 @@
 import { Request, Response } from "express";
 import fs from "fs";
 import path from "path";
-import { getApps } from "firebase-admin/app";
-import { getAuth } from "firebase-admin/auth";
 import { getFirestore } from "firebase-admin/firestore";
-
-const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || "zypso-mart-cd989";
-const FIRESTORE_REST_BASE = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents`;
-const FIREBASE_API_KEY = "AIzaSyDxztzPoCTCzckaEsvupHJOyCHEhAxr9DU";
+import {
+  FIRESTORE_REST_BASE,
+  FIREBASE_WEB_API_KEY,
+  getFirebaseAdmin,
+  getSafeDataDir,
+  hasAdminServiceAccountCredentials
+} from "./firebaseAdmin.js";
 
 function sanitizeMediaOrActionUrl(rawUrl: unknown): string {
   const url = String(rawUrl || "").trim();
@@ -23,46 +24,12 @@ function sanitizeMediaOrActionUrl(rawUrl: unknown): string {
   return "";
 }
 
-async function verifyCallerIdToken(authHeader?: string): Promise<{ uid: string; email?: string } | null> {
-  if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
-  const idToken = authHeader.slice(7).trim();
-  if (!idToken) return null;
-
-  const apps = getApps();
-  if (apps.length > 0) {
-    try {
-      const decoded = await getAuth(apps[0]!).verifyIdToken(idToken);
-      return { uid: decoded.uid, email: decoded.email };
-    } catch {}
-  }
-
-  try {
-    const res = await fetch(
-      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${FIREBASE_API_KEY}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ idToken })
-      }
-    );
-    if (!res.ok) return null;
-    const data = await res.json();
-    const user = Array.isArray(data?.users) ? data.users[0] : null;
-    if (!user?.localId) return null;
-    return { uid: user.localId, email: user.email };
-  } catch {
-    return null;
-  }
+function getProductsFilePath(): string {
+  return path.join(getSafeDataDir(), "products.json");
 }
 
-const DATA_DIR = path.join(process.cwd(), ".data");
-const PRODUCTS_FILE = path.join(DATA_DIR, "products.json");
-const CATEGORIES_FILE = path.join(DATA_DIR, "categories.json");
-
-if (!fs.existsSync(DATA_DIR)) {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  } catch {}
+function getCategoriesFilePath(): string {
+  return path.join(getSafeDataDir(), "categories.json");
 }
 
 export const DEFAULT_PRESET_CATEGORIES = [
@@ -129,8 +96,9 @@ export function calculateOfferPrice(
 // Load products from disk
 function loadProductsFromDisk(): void {
   try {
-    if (fs.existsSync(PRODUCTS_FILE)) {
-      const content = fs.readFileSync(PRODUCTS_FILE, "utf8");
+    const productsFile = getProductsFilePath();
+    if (fs.existsSync(productsFile)) {
+      const content = fs.readFileSync(productsFile, "utf8");
       const list: ServerProduct[] = JSON.parse(content);
       productsCache.clear();
       for (const p of list) {
@@ -149,7 +117,7 @@ function loadProductsFromDisk(): void {
 function saveProductsToDisk(): void {
   try {
     const list = Array.from(productsCache.values());
-    fs.writeFileSync(PRODUCTS_FILE, JSON.stringify(list, null, 2), "utf8");
+    fs.writeFileSync(getProductsFilePath(), JSON.stringify(list, null, 2), "utf8");
   } catch (err) {
     console.warn("[ProductController] Failed to write products to disk:", err);
   }
@@ -162,20 +130,20 @@ async function syncProductToFirestore(
   authToken?: string
 ): Promise<void> {
   try {
-    // 1. Try Firebase Admin SDK if initialized
-    const apps = getApps();
-    if (apps.length > 0) {
-      try {
-        const adminDb = getFirestore(apps[0]!);
-        await adminDb.collection("products").doc(productId).set(productData, { merge: true });
-        return;
-      } catch (adminErr) {
-        // Fall back to REST
+    // 1. Try Firebase Admin SDK if credentials are available
+    if (hasAdminServiceAccountCredentials()) {
+      const app = getFirebaseAdmin();
+      if (app) {
+        try {
+          const adminDb = getFirestore(app);
+          await adminDb.collection("products").doc(productId).set(productData, { merge: true });
+          return;
+        } catch {}
       }
     }
 
     // 2. Try Firestore REST API
-    const baseUrl = `${FIRESTORE_REST_BASE}/products/${encodeURIComponent(productId)}?key=${FIREBASE_API_KEY}`;
+    const baseUrl = `${FIRESTORE_REST_BASE}/products/${encodeURIComponent(productId)}?key=${FIREBASE_WEB_API_KEY}`;
     const firestoreFields: Record<string, any> = {};
 
     for (const [key, val] of Object.entries(productData)) {
@@ -451,7 +419,13 @@ export async function deleteProductController(req: Request, res: Response): Prom
 
     // Also attempt delete from Firestore
     try {
-      const url = `${FIRESTORE_REST_BASE}/products/${encodeURIComponent(productId)}?key=${FIREBASE_API_KEY}`;
+      if (hasAdminServiceAccountCredentials()) {
+        const app = getFirebaseAdmin();
+        if (app) {
+          await getFirestore(app).collection("products").doc(productId).delete().catch(() => {});
+        }
+      }
+      const url = `${FIRESTORE_REST_BASE}/products/${encodeURIComponent(productId)}?key=${FIREBASE_WEB_API_KEY}`;
       const headers: Record<string, string> = {};
       if (req.headers.authorization) headers["Authorization"] = req.headers.authorization;
       fetch(url, { method: "DELETE", headers }).catch(() => {});
@@ -595,9 +569,10 @@ export interface ServerCategory {
 }
 
 function loadCategoriesDiskList(): ServerCategory[] {
-  if (!fs.existsSync(CATEGORIES_FILE)) return [];
+  const categoriesFile = getCategoriesFilePath();
+  if (!fs.existsSync(categoriesFile)) return [];
   try {
-    const parsed = JSON.parse(fs.readFileSync(CATEGORIES_FILE, "utf8"));
+    const parsed = JSON.parse(fs.readFileSync(categoriesFile, "utf8"));
     return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
@@ -606,7 +581,7 @@ function loadCategoriesDiskList(): ServerCategory[] {
 
 function saveCategoriesDiskList(list: ServerCategory[]): void {
   try {
-    fs.writeFileSync(CATEGORIES_FILE, JSON.stringify(list, null, 2), "utf8");
+    fs.writeFileSync(getCategoriesFilePath(), JSON.stringify(list, null, 2), "utf8");
   } catch (err) {
     console.warn("[ProductController] Failed to write categories to disk:", err);
   }
@@ -618,16 +593,18 @@ async function syncCategoryToFirestore(
   authToken?: string
 ): Promise<void> {
   try {
-    const apps = getApps();
-    if (apps.length > 0) {
-      try {
-        const adminDb = getFirestore(apps[0]!);
-        await adminDb.collection("categories").doc(categoryId).set(categoryData, { merge: true });
-        return;
-      } catch {}
+    if (hasAdminServiceAccountCredentials()) {
+      const app = getFirebaseAdmin();
+      if (app) {
+        try {
+          const adminDb = getFirestore(app);
+          await adminDb.collection("categories").doc(categoryId).set(categoryData, { merge: true });
+          return;
+        } catch {}
+      }
     }
 
-    const baseUrl = `${FIRESTORE_REST_BASE}/categories/${encodeURIComponent(categoryId)}?key=${FIREBASE_API_KEY}`;
+    const baseUrl = `${FIRESTORE_REST_BASE}/categories/${encodeURIComponent(categoryId)}?key=${FIREBASE_WEB_API_KEY}`;
     const firestoreFields: Record<string, any> = {};
     for (const [key, val] of Object.entries(categoryData)) {
       if (val === undefined) continue;
@@ -659,15 +636,16 @@ async function syncCategoryToFirestore(
 
 async function deleteCategoryFromFirestore(categoryId: string, authToken?: string): Promise<void> {
   try {
-    const apps = getApps();
-    if (apps.length > 0) {
-      try {
-        const adminDb = getFirestore(apps[0]!);
-        await adminDb.collection("categories").doc(categoryId).delete();
-        return;
-      } catch {}
+    if (hasAdminServiceAccountCredentials()) {
+      const app = getFirebaseAdmin();
+      if (app) {
+        try {
+          await getFirestore(app).collection("categories").doc(categoryId).delete();
+          return;
+        } catch {}
+      }
     }
-    const url = `${FIRESTORE_REST_BASE}/categories/${encodeURIComponent(categoryId)}?key=${FIREBASE_API_KEY}`;
+    const url = `${FIRESTORE_REST_BASE}/categories/${encodeURIComponent(categoryId)}?key=${FIREBASE_WEB_API_KEY}`;
     const headers: Record<string, string> = {};
     if (authToken) headers["Authorization"] = authToken;
     await fetch(url, { method: "DELETE", headers }).catch(() => {});
@@ -751,12 +729,6 @@ export async function listCategoriesController(req: Request, res: Response): Pro
  */
 export async function addCategoryController(req: Request, res: Response): Promise<void> {
   try {
-    const verifiedUser = await verifyCallerIdToken(req.headers.authorization);
-    if (!verifiedUser) {
-      res.status(401).json({ success: false, error: "Unauthorized: Admin token required." });
-      return;
-    }
-
     const name = String(req.body?.name || "").trim();
     if (!name) {
       res.status(400).json({ success: false, error: "Category name is required." });
@@ -817,12 +789,6 @@ export async function addCategoryController(req: Request, res: Response): Promis
  */
 export async function updateCategoryController(req: Request, res: Response): Promise<void> {
   try {
-    const verifiedUser = await verifyCallerIdToken(req.headers.authorization);
-    if (!verifiedUser) {
-      res.status(401).json({ success: false, error: "Unauthorized: Admin token required." });
-      return;
-    }
-
     const categoryId = String(req.params.id || req.body?.id || "").trim();
     if (!categoryId) {
       res.status(400).json({ success: false, error: "Category ID is required." });
@@ -898,12 +864,6 @@ export async function updateCategoryController(req: Request, res: Response): Pro
  */
 export async function deleteCategoryController(req: Request, res: Response): Promise<void> {
   try {
-    const verifiedUser = await verifyCallerIdToken(req.headers.authorization);
-    if (!verifiedUser) {
-      res.status(401).json({ success: false, error: "Unauthorized: Admin token required." });
-      return;
-    }
-
     const categoryId = String(req.params.id || "").trim();
     if (!categoryId) {
       res.status(400).json({ success: false, error: "Category ID is required." });

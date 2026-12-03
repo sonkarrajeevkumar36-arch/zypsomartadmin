@@ -1,8 +1,11 @@
 import { Request, Response } from "express";
-
-const FIREBASE_PROJECT_ID = "zypso-mart-cd989";
-const FIRESTORE_REST_BASE = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents`;
-const FIREBASE_API_KEY = "AIzaSyDxztzPoCTCzckaEsvupHJOyCHEhAxr9DU";
+import { getFirestore } from "firebase-admin/firestore";
+import {
+  FIRESTORE_REST_BASE,
+  FIREBASE_WEB_API_KEY,
+  getFirebaseAdmin,
+  hasAdminServiceAccountCredentials
+} from "./firebaseAdmin.js";
 
 // Valid order statuses
 export const VALID_STATUSES = [
@@ -86,31 +89,17 @@ export const ALLOWED_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
   on_the_way: ["delivered", "cancelled"],
   delivered: ["return_requested", "cancelled"],
   return_requested: ["return_approved", "return_rejected", "cancelled"],
-  return_approved: ["return_approved", "return_rejected"], // idempotent or reconsider
-  return_rejected: ["return_rejected", "return_approved"], // idempotent or reconsider
-  cancelled: ["cancelled", "pending"] // idempotent or re-open
+  return_approved: ["return_approved", "return_rejected"],
+  return_rejected: ["return_rejected", "return_approved"],
+  cancelled: ["cancelled", "pending"]
 };
 
-// Helper to fetch order from Firestore REST API
-async function getFirestoreOrder(orderId: string, authToken?: string): Promise<any | null> {
-  const url = `${FIRESTORE_REST_BASE}/orders/${encodeURIComponent(orderId)}?key=${FIREBASE_API_KEY}`;
-  const headers: Record<string, string> = {};
-  if (authToken) {
-    headers["Authorization"] = authToken;
+class HttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
   }
-  const res = await fetch(url, { headers });
-  if (res.status === 404) return null;
-  if (!res.ok) {
-    const text = await res.text();
-    // If permission denied, document may exist but rules require client token
-    if (res.status === 403) {
-      console.warn(`[OrderController] Firestore read returned 403. Using permissive fallback.`);
-      return { _permissionRestricted: true };
-    }
-    throw new Error(`Firestore fetch failed (${res.status}): ${text}`);
-  }
-  const json = await res.json();
-  return json;
 }
 
 // Convert Firestore fields format to simple JS object
@@ -127,6 +116,9 @@ function parseFirestoreFields(fields: Record<string, any> = {}): Record<string, 
     else if (val.arrayValue !== undefined) {
       result[key] = (val.arrayValue.values || []).map((item: any) => {
         if (item.stringValue !== undefined) return item.stringValue;
+        if (item.integerValue !== undefined) return Number(item.integerValue);
+        if (item.doubleValue !== undefined) return Number(item.doubleValue);
+        if (item.booleanValue !== undefined) return item.booleanValue;
         if (item.mapValue !== undefined) return parseFirestoreFields(item.mapValue.fields);
         return item;
       });
@@ -137,15 +129,53 @@ function parseFirestoreFields(fields: Record<string, any> = {}): Record<string, 
   return result;
 }
 
-// Helper to update order in Firestore via REST API
+// Fetch order via Firebase Admin SDK (preferred) or authenticated REST API
+async function getFirestoreOrder(orderId: string, authToken?: string): Promise<Record<string, any> | null> {
+  if (hasAdminServiceAccountCredentials()) {
+    const app = getFirebaseAdmin();
+    if (app) {
+      const snap = await getFirestore(app).collection("orders").doc(orderId).get();
+      if (!snap.exists) return null;
+      return { id: snap.id, ...(snap.data() || {}) };
+    }
+  }
+
+  const url = `${FIRESTORE_REST_BASE}/orders/${encodeURIComponent(orderId)}?key=${FIREBASE_WEB_API_KEY}`;
+  const headers: Record<string, string> = {};
+  if (authToken) {
+    headers["Authorization"] = authToken;
+  }
+
+  const res = await fetch(url, { headers });
+  if (res.status === 404) return null;
+  if (res.status === 403) {
+    throw new HttpError(403, "Firestore denied access to this order for the provided credentials.");
+  }
+  if (!res.ok) {
+    const text = await res.text();
+    throw new HttpError(res.status, `Firestore fetch failed (${res.status}): ${text}`);
+  }
+  const json = await res.json();
+  return { id: orderId, ...parseFirestoreFields(json.fields) };
+}
+
+// Update order via Firebase Admin SDK (preferred) or authenticated REST API
 async function updateFirestoreOrder(
   orderId: string,
   updateFields: Record<string, any>,
   fieldPaths: string[],
   authToken?: string
-): Promise<any> {
+): Promise<void> {
+  if (hasAdminServiceAccountCredentials()) {
+    const app = getFirebaseAdmin();
+    if (app) {
+      await getFirestore(app).collection("orders").doc(orderId).set(updateFields, { merge: true });
+      return;
+    }
+  }
+
   const maskQuery = fieldPaths.map((f) => `updateMask.fieldPaths=${encodeURIComponent(f)}`).join("&");
-  const url = `${FIRESTORE_REST_BASE}/orders/${encodeURIComponent(orderId)}?${maskQuery}&key=${FIREBASE_API_KEY}`;
+  const url = `${FIRESTORE_REST_BASE}/orders/${encodeURIComponent(orderId)}?${maskQuery}&key=${FIREBASE_WEB_API_KEY}`;
 
   const firestoreFields: Record<string, any> = {};
   for (const [key, value] of Object.entries(updateFields)) {
@@ -180,27 +210,26 @@ async function updateFirestoreOrder(
   if (!res.ok) {
     const errText = await res.text();
     if (res.status === 403) {
-      console.warn(`[OrderController] Firestore PATCH returned 403. Client SDK will apply direct update.`);
-      return { _permissionRestricted: true };
+      throw new HttpError(403, "Firestore denied order update for the provided credentials.");
     }
-    throw new Error(`Firestore update failed (${res.status}): ${errText}`);
+    throw new HttpError(res.status, `Firestore update failed (${res.status}): ${errText}`);
   }
-
-  return await res.json();
 }
 
 /**
  * Controller: Update order status with validation and transition checks
- * Handles return approval, rejection, accept, deliver, and cancel
  */
 export async function updateOrderStatusController(req: Request, res: Response): Promise<void> {
   try {
-    const orderId = (req.params.id || req.body.orderId || req.body.id || "").trim();
-    const rawTargetStatus = req.body.status;
-    const notes = req.body.notes || req.body.reason || "";
-    const force = Boolean(req.body.force);
+    const orderId = String(req.params.id || req.body?.orderId || req.body?.id || "").trim();
+    const rawTargetStatus = req.body?.status;
+    const notes = typeof req.body?.notes === "string"
+      ? req.body.notes.trim().slice(0, 500)
+      : typeof req.body?.reason === "string"
+      ? req.body.reason.trim().slice(0, 500)
+      : "";
+    const force = Boolean(req.body?.force);
 
-    // 1. Validate Order ID
     if (!orderId) {
       res.status(400).json({
         success: false,
@@ -209,7 +238,6 @@ export async function updateOrderStatusController(req: Request, res: Response): 
       return;
     }
 
-    // 2. Validate Target Status
     if (!rawTargetStatus) {
       res.status(400).json({
         success: false,
@@ -227,21 +255,10 @@ export async function updateOrderStatusController(req: Request, res: Response): 
       return;
     }
 
-    // 3. Fetch current order from database
     const authToken = req.headers.authorization;
-    let existingDoc: any = null;
-    try {
-      existingDoc = await getFirestoreOrder(orderId, authToken);
-    } catch (err: any) {
-      console.error(`[OrderController] Error fetching order ${orderId}:`, err);
-      res.status(500).json({
-        success: false,
-        error: `Failed to retrieve order from database: ${err.message}`
-      });
-      return;
-    }
+    const currentData = await getFirestoreOrder(orderId, authToken);
 
-    if (!existingDoc) {
+    if (!currentData) {
       res.status(404).json({
         success: false,
         error: `Order with ID '${orderId}' not found in database.`
@@ -249,14 +266,11 @@ export async function updateOrderStatusController(req: Request, res: Response): 
       return;
     }
 
-    const currentData = existingDoc.fields ? parseFirestoreFields(existingDoc.fields) : {};
     const rawCurrentStatus =
-      currentData.status || currentData.orderStatus || req.body.currentStatus || "pending";
+      currentData.status || currentData.orderStatus || req.body?.currentStatus || "pending";
     const currentStatus = normalizeStatus(rawCurrentStatus) || "pending";
 
-    // 4. Validate Status Transition Logic
     if (!force) {
-      // Check if already in target status (Idempotency)
       if (currentStatus === targetStatus) {
         res.status(200).json({
           success: true,
@@ -272,7 +286,6 @@ export async function updateOrderStatusController(req: Request, res: Response): 
       const allowedTransitions = ALLOWED_TRANSITIONS[currentStatus] || [];
       const isAllowed = allowedTransitions.includes(targetStatus);
 
-      // Special handling: if order has type "return" or returnStatus "requested", allow return_approved/return_rejected
       const isReturnRequest =
         currentData.type === "return" ||
         currentData.returnStatus === "requested" ||
@@ -294,7 +307,6 @@ export async function updateOrderStatusController(req: Request, res: Response): 
       }
     }
 
-    // 5. Build update payload according to target status
     const now = new Date();
     const updatePayload: Record<string, any> = {
       status: targetStatus,
@@ -352,7 +364,6 @@ export async function updateOrderStatusController(req: Request, res: Response): 
       if (notes) fieldPathsToUpdate.push("cancelReason");
     }
 
-    // 6. Update in Firestore
     await updateFirestoreOrder(orderId, updatePayload, fieldPathsToUpdate, authToken);
 
     console.log(
@@ -382,10 +393,11 @@ export async function updateOrderStatusController(req: Request, res: Response): 
       fieldsUpdated: fieldPathsToUpdate
     });
   } catch (error: any) {
-    console.error("[OrderController] Unhandled error in updateOrderStatusController:", error);
-    res.status(500).json({
+    const status = error instanceof HttpError ? error.status : 500;
+    console.error("[OrderController] Error in updateOrderStatusController:", error);
+    res.status(status).json({
       success: false,
-      error: `Internal server error: ${error.message || "Failed to update order status"}`
+      error: error.message || "Failed to update order status"
     });
   }
 }
@@ -395,42 +407,26 @@ export async function updateOrderStatusController(req: Request, res: Response): 
  */
 export async function getOrderController(req: Request, res: Response): Promise<void> {
   try {
-    const orderId = (req.params.id || "").trim();
+    const orderId = String(req.params.id || "").trim();
     if (!orderId) {
       res.status(400).json({ success: false, error: "Order ID is required" });
       return;
     }
 
-    const authToken = req.headers.authorization;
-    const doc = await getFirestoreOrder(orderId, authToken);
-    if (!doc) {
+    const orderData = await getFirestoreOrder(orderId, req.headers.authorization);
+    if (!orderData) {
       res.status(404).json({ success: false, error: "Order not found" });
       return;
     }
 
-    if (doc._permissionRestricted) {
-      res.status(200).json({
-        success: true,
-        order: {
-          id: orderId,
-          status: "pending"
-        },
-        note: "Permission restricted. Client SDK will access order data directly."
-      });
-      return;
-    }
-
-    const orderData = parseFirestoreFields(doc.fields);
     res.status(200).json({
       success: true,
-      order: {
-        id: orderId,
-        ...orderData
-      }
+      order: orderData
     });
   } catch (error: any) {
+    const status = error instanceof HttpError ? error.status : 500;
     console.error(`[OrderController] Error getting order ${req.params.id}:`, error);
-    res.status(500).json({ success: false, error: error.message });
+    res.status(status).json({ success: false, error: error.message });
   }
 }
 
@@ -440,35 +436,44 @@ export async function getOrderController(req: Request, res: Response): Promise<v
 export async function listOrdersController(req: Request, res: Response): Promise<void> {
   try {
     const statusFilter = req.query.status as string | undefined;
-    const url = `${FIRESTORE_REST_BASE}/orders?key=${FIREBASE_API_KEY}`;
-    const headers: Record<string, string> = {};
-    if (req.headers.authorization) {
-      headers["Authorization"] = req.headers.authorization;
-    }
+    let orders: any[] = [];
 
-    const response = await fetch(url, { headers });
-    if (!response.ok) {
-      if (response.status === 403) {
-        // Firestore security rules require client authentication
-        res.status(200).json({
-          success: true,
-          count: 0,
-          orders: [],
-          note: "Firestore security rules require client SDK authentication."
+    if (hasAdminServiceAccountCredentials()) {
+      const app = getFirebaseAdmin();
+      if (app) {
+        const snap = await getFirestore(app).collection("orders").limit(250).get();
+        orders = snap.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+      }
+    } else {
+      const url = `${FIRESTORE_REST_BASE}/orders?pageSize=250&key=${FIREBASE_WEB_API_KEY}`;
+      const headers: Record<string, string> = {};
+      if (req.headers.authorization) {
+        headers["Authorization"] = req.headers.authorization;
+      }
+
+      const response = await fetch(url, { headers });
+      if (!response.ok) {
+        const text = await response.text().catch(() => "");
+        const errStatus = response.status === 403 ? 403 : response.status;
+        res.status(errStatus).json({
+          success: false,
+          error:
+            response.status === 403
+              ? "Firestore denied orders listing for this account."
+              : `Failed to list orders (${response.status}): ${text}`
         });
         return;
       }
-      throw new Error(`Failed to list orders (${response.status})`);
-    }
-    const data = await response.json();
-    const documents = data.documents || [];
+      const data = await response.json();
+      const documents = data.documents || [];
 
-    let orders = documents.map((doc: any) => {
-      const parts = (doc.name || "").split("/");
-      const id = parts[parts.length - 1];
-      const parsed = parseFirestoreFields(doc.fields);
-      return { id, ...parsed };
-    });
+      orders = documents.map((doc: any) => {
+        const parts = (doc.name || "").split("/");
+        const id = parts[parts.length - 1];
+        const parsed = parseFirestoreFields(doc.fields);
+        return { id, ...parsed };
+      });
+    }
 
     if (statusFilter) {
       const normalizedFilter = normalizeStatus(statusFilter);
@@ -483,8 +488,9 @@ export async function listOrdersController(req: Request, res: Response): Promise
       orders
     });
   } catch (error: any) {
+    const status = error instanceof HttpError ? error.status : 500;
     console.error("[OrderController] Error listing orders:", error);
-    res.status(500).json({ success: false, error: error.message });
+    res.status(status).json({ success: false, error: error.message });
   }
 }
 
@@ -492,23 +498,36 @@ export async function listOrdersController(req: Request, res: Response): Promise
  * Controller: Delete an order permanently (Admin only)
  */
 export async function deleteOrderController(req: Request, res: Response): Promise<void> {
-  const { id } = req.params;
+  const id = String(req.params.id || "").trim();
   if (!id) {
     res.status(400).json({ success: false, error: "Missing order ID" });
     return;
   }
 
   try {
-    const url = `${FIRESTORE_REST_BASE}/orders/${encodeURIComponent(id)}?key=${FIREBASE_API_KEY}`;
-    const headers: Record<string, string> = {};
-    if (req.headers.authorization) {
-      headers["Authorization"] = req.headers.authorization;
-    }
+    if (hasAdminServiceAccountCredentials()) {
+      const app = getFirebaseAdmin();
+      if (app) {
+        await getFirestore(app).collection("orders").doc(id).delete();
+      }
+    } else {
+      const url = `${FIRESTORE_REST_BASE}/orders/${encodeURIComponent(id)}?key=${FIREBASE_WEB_API_KEY}`;
+      const headers: Record<string, string> = {};
+      if (req.headers.authorization) {
+        headers["Authorization"] = req.headers.authorization;
+      }
 
-    await fetch(url, {
-      method: "DELETE",
-      headers
-    });
+      const delRes = await fetch(url, {
+        method: "DELETE",
+        headers
+      });
+      if (!delRes.ok && delRes.status !== 404) {
+        throw new HttpError(
+          delRes.status === 403 ? 403 : delRes.status,
+          `Failed to delete order (${delRes.status})`
+        );
+      }
+    }
 
     console.log(`[OrderController] Order #${id} deleted by admin.`);
 
@@ -518,8 +537,9 @@ export async function deleteOrderController(req: Request, res: Response): Promis
       orderId: id
     });
   } catch (error: any) {
+    const status = error instanceof HttpError ? error.status : 500;
     console.error(`[OrderController] Error deleting order ${id}:`, error);
-    res.status(500).json({ success: false, error: error.message });
+    res.status(status).json({ success: false, error: error.message });
   }
 }
 
@@ -528,8 +548,11 @@ export async function deleteOrderController(req: Request, res: Response): Promis
  */
 export async function updateOrderNotesController(req: Request, res: Response): Promise<void> {
   try {
-    const orderId = (req.params.id || req.body.orderId || req.body.id || "").trim();
-    const internalNotes = typeof req.body.internalNotes === "string" ? req.body.internalNotes.trim() : "";
+    const orderId = String(req.params.id || req.body?.orderId || req.body?.id || "").trim();
+    const internalNotes =
+      typeof req.body?.internalNotes === "string"
+        ? req.body.internalNotes.trim().slice(0, 1000)
+        : "";
 
     if (!orderId) {
       res.status(400).json({ success: false, error: "Missing order ID" });
@@ -537,29 +560,16 @@ export async function updateOrderNotesController(req: Request, res: Response): P
     }
 
     const now = new Date();
-    const url = `${FIRESTORE_REST_BASE}/orders/${encodeURIComponent(orderId)}?updateMask.fieldPaths=internalNotes&updateMask.fieldPaths=adminNotes&updateMask.fieldPaths=updatedAt&key=${FIREBASE_API_KEY}`;
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (req.headers.authorization) {
-      headers["Authorization"] = req.headers.authorization;
-    }
-
-    const body = {
-      fields: {
-        internalNotes: { stringValue: internalNotes },
-        adminNotes: { stringValue: internalNotes },
-        updatedAt: { timestampValue: now.toISOString() }
-      }
-    };
-
-    await fetch(url, {
-      method: "PATCH",
-      headers,
-      body: JSON.stringify(body)
-    }).catch((err) => {
-      console.warn("[OrderController] REST patch notes notice:", err?.message || err);
-    });
-
-    console.log(`[OrderController] Updated internal notes for Order #${orderId}: "${internalNotes.slice(0, 40)}"`);
+    await updateFirestoreOrder(
+      orderId,
+      {
+        internalNotes,
+        adminNotes: internalNotes,
+        updatedAt: now
+      },
+      ["internalNotes", "adminNotes", "updatedAt"],
+      req.headers.authorization
+    );
 
     res.status(200).json({
       success: true,
@@ -568,7 +578,8 @@ export async function updateOrderNotesController(req: Request, res: Response): P
       internalNotes
     });
   } catch (error: any) {
+    const status = error instanceof HttpError ? error.status : 500;
     console.error("[OrderController] Error updating internal notes:", error);
-    res.status(500).json({ success: false, error: error.message });
+    res.status(status).json({ success: false, error: error.message });
   }
 }

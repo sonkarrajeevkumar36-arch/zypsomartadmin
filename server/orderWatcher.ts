@@ -1,14 +1,14 @@
-import { getApps } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 import {
   dispatchNewOrderAlarm,
-  hasOrderBeenAlerted,
-  hasAdminServiceAccountCredentials
+  hasOrderBeenAlerted
 } from "./fcmController.js";
-
-const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || "zypso-mart-cd989";
-const FIRESTORE_REST_BASE = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents`;
-const FIREBASE_API_KEY = "AIzaSyDxztzPoCTCzckaEsvupHJOyCHEhAxr9DU";
+import {
+  FIRESTORE_REST_BASE,
+  FIREBASE_WEB_API_KEY,
+  getFirebaseAdmin,
+  hasAdminServiceAccountCredentials
+} from "./firebaseAdmin.js";
 
 // Keep track of observed order IDs so we only alert for new orders
 const observedOrderIds = new Set<string>();
@@ -48,7 +48,7 @@ function extractStatus(fields: Record<string, any>): string {
  */
 async function seedExistingOrders(): Promise<void> {
   try {
-    const url = `${FIRESTORE_REST_BASE}/orders?key=${FIREBASE_API_KEY}&pageSize=100`;
+    const url = `${FIRESTORE_REST_BASE}/orders?key=${FIREBASE_WEB_API_KEY}&pageSize=100`;
     const response = await fetch(url);
     if (!response.ok) return;
 
@@ -130,7 +130,7 @@ async function checkRecentOrdersViaREST() {
   if (!isInitialized) return;
 
   try {
-    const url = `${FIRESTORE_REST_BASE}/orders?key=${FIREBASE_API_KEY}&pageSize=20`;
+    const url = `${FIRESTORE_REST_BASE}/orders?key=${FIREBASE_WEB_API_KEY}&pageSize=20`;
     const response = await fetch(url);
     if (!response.ok) return;
 
@@ -165,10 +165,10 @@ function attachAdminFirestoreListener(): boolean {
   }
 
   try {
-    const apps = getApps();
-    if (apps.length === 0) return false;
+    const app = getFirebaseAdmin();
+    if (!app) return false;
 
-    const db = getFirestore(apps[0]!);
+    const db = getFirestore(app);
     console.log("[Order Watcher] Attaching real-time Firestore Admin SDK onSnapshot listener...");
 
     firestoreUnsubscribe = db.collection("orders").onSnapshot(

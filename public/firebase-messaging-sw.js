@@ -107,30 +107,14 @@ self.addEventListener('push', (event) => {
   }
 });
 
-// Handle Notification click (View Order or Accept Order)
+// Handle Notification click (View Order or Accept Order inside authenticated Admin Dashboard)
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const notificationData = event.notification.data || {};
   const targetUrl = notificationData.url || '/?tab=orders';
 
-  if (event.action === 'accept' && notificationData.orderId) {
-    // Direct accept action from notification button
-    const acceptPromise = fetch(`/api/orders/${encodeURIComponent(notificationData.orderId)}/status`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        status: 'accepted',
-        notes: 'Accepted directly from background push notification'
-      })
-    })
-      .catch((err) => console.error('[SW] Direct accept error:', err))
-      .then(() => openOrFocusClient(targetUrl));
-
-    event.waitUntil(acceptPromise);
-  } else {
-    // Default click or 'view' action
-    event.waitUntil(openOrFocusClient(targetUrl));
-  }
+  // Always open the authenticated admin dashboard rather than issuing unauthenticated mutations
+  event.waitUntil(openOrFocusClient(targetUrl));
 });
 
 function openOrFocusClient(urlToOpen) {

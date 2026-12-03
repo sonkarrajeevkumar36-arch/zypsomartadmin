@@ -1,23 +1,23 @@
 import { Request, Response } from "express";
 import fs from "fs";
 import path from "path";
-import { initializeApp, getApps, deleteApp, cert, type App } from "firebase-admin/app";
 import { getMessaging, type MulticastMessage } from "firebase-admin/messaging";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
+import {
+  FIRESTORE_REST_BASE,
+  FIREBASE_WEB_API_KEY,
+  getFirebaseAdmin,
+  getSafeDataDir,
+  getServiceAccountFilePath,
+  hasAdminServiceAccountCredentials,
+  reinitializeFirebaseAdminWithCert
+} from "./firebaseAdmin.js";
+import type { AuthenticatedAdminRequest } from "./adminAuth.js";
 
-const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || "zypso-mart-cd989";
-const FIRESTORE_REST_BASE = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents`;
-const FIREBASE_API_KEY = "AIzaSyDxztzPoCTCzckaEsvupHJOyCHEhAxr9DU";
+export { getFirebaseAdmin, hasAdminServiceAccountCredentials };
 
-// Local storage directory for server token persistence
-const DATA_DIR = path.join(process.cwd(), ".data");
-const TOKENS_FILE = path.join(DATA_DIR, "admin_tokens.json");
-const SERVICE_ACCOUNT_FILE = path.join(DATA_DIR, "service-account.json");
-
-if (!fs.existsSync(DATA_DIR)) {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  } catch {}
+function getTokensFilePath(): string {
+  return path.join(getSafeDataDir(), "admin_tokens.json");
 }
 
 // In-memory persistent map of registered admin device tokens
@@ -38,8 +38,9 @@ const persistentDeviceTokensMap = new Map<string, DeviceTokenInfo>();
 // Load cached tokens from disk on startup
 function loadTokensFromDisk() {
   try {
-    if (fs.existsSync(TOKENS_FILE)) {
-      const raw = fs.readFileSync(TOKENS_FILE, "utf8");
+    const tokensFile = getTokensFilePath();
+    if (fs.existsSync(tokensFile)) {
+      const raw = fs.readFileSync(tokensFile, "utf8");
       const list: DeviceTokenInfo[] = JSON.parse(raw);
       for (const item of list) {
         if (item.token) {
@@ -56,7 +57,7 @@ function loadTokensFromDisk() {
 function saveTokensToDisk() {
   try {
     const list = Array.from(persistentDeviceTokensMap.values());
-    fs.writeFileSync(TOKENS_FILE, JSON.stringify(list, null, 2), "utf8");
+    fs.writeFileSync(getTokensFilePath(), JSON.stringify(list, null, 2), "utf8");
   } catch (err) {
     console.warn("[FCM Backend] Error saving tokens to disk:", err);
   }
@@ -67,106 +68,20 @@ loadTokensFromDisk();
 // In-memory cache of alerted order IDs for ultra-fast local duplicate protection
 export const alertedOrderIdsCache = new Set<string>();
 
-let adminApp: App | null = null;
-
-/**
- * Check if the server environment has explicit Firebase Admin Service Account credentials
- */
-export function hasAdminServiceAccountCredentials(): boolean {
-  if (fs.existsSync(SERVICE_ACCOUNT_FILE)) return true;
-  if (fs.existsSync(path.join(process.cwd(), "service-account.json"))) return true;
-  return Boolean(
-    process.env.FIREBASE_SERVICE_ACCOUNT ||
-    process.env.FIREBASE_SERVICE_ACCOUNT_KEY ||
-    process.env.GOOGLE_SERVICE_ACCOUNT ||
-    process.env.GOOGLE_APPLICATION_CREDENTIALS
-  );
-}
-
-/**
- * Parse Service Account object from env or local file
- */
-function getServiceAccountObject(): any {
-  if (fs.existsSync(SERVICE_ACCOUNT_FILE)) {
-    try {
-      return JSON.parse(fs.readFileSync(SERVICE_ACCOUNT_FILE, "utf8"));
-    } catch {}
-  }
-  const rootSA = path.join(process.cwd(), "service-account.json");
-  if (fs.existsSync(rootSA)) {
-    try {
-      return JSON.parse(fs.readFileSync(rootSA, "utf8"));
-    } catch {}
-  }
-
-  const raw =
-    process.env.FIREBASE_SERVICE_ACCOUNT ||
-    process.env.FIREBASE_SERVICE_ACCOUNT_KEY ||
-    process.env.GOOGLE_SERVICE_ACCOUNT;
-
-  if (raw) {
-    try {
-      const trimmed = raw.trim();
-      if (trimmed.startsWith("{")) return JSON.parse(trimmed);
-      const decoded = Buffer.from(trimmed, "base64").toString("utf8");
-      if (decoded.trim().startsWith("{")) return JSON.parse(decoded);
-    } catch {}
-  }
-
-  if (process.env.GOOGLE_APPLICATION_CREDENTIALS && fs.existsSync(process.env.GOOGLE_APPLICATION_CREDENTIALS)) {
-    try {
-      return JSON.parse(fs.readFileSync(process.env.GOOGLE_APPLICATION_CREDENTIALS, "utf8"));
-    } catch {}
-  }
-
-  return null;
-}
-
-/**
- * Initialize Firebase Admin SDK using Service Account credentials for zypso-mart-cd989
- */
-export function getFirebaseAdmin(): App | null {
-  const existingApps = getApps();
-  if (existingApps.length > 0) {
-    adminApp = existingApps[0]!;
-    return adminApp;
-  }
-
-  try {
-    const certObj = getServiceAccountObject();
-    if (certObj) {
-      console.log("[Firebase Admin] Initializing with service account credentials for HTTP v1...");
-      adminApp = initializeApp({
-        credential: cert(certObj),
-        projectId: certObj.project_id || FIREBASE_PROJECT_ID
-      });
-      return adminApp;
-    }
-
-    // Default initialization with projectId only
-    adminApp = initializeApp({
-      projectId: FIREBASE_PROJECT_ID
-    });
-    return adminApp;
-  } catch (err: any) {
-    try {
-      adminApp = initializeApp({
-        projectId: FIREBASE_PROJECT_ID
-      });
-      return adminApp;
-    } catch {
-      return null;
-    }
-  }
-}
-
 getFirebaseAdmin();
 
 /**
- * Endpoint to configure Service Account JSON from Admin UI settings
+ * Endpoint to configure Service Account JSON from Admin UI settings (Admin-authenticated only)
  */
-export async function configureServiceAccountController(req: Request, res: Response) {
+export async function configureServiceAccountController(req: AuthenticatedAdminRequest, res: Response) {
   try {
+    if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+      return res.status(409).json({
+        success: false,
+        error: "Service account is managed via FIREBASE_SERVICE_ACCOUNT_JSON environment variable."
+      });
+    }
+
     const { serviceAccountJson } = req.body;
     if (!serviceAccountJson) {
       return res.status(400).json({ error: "Missing serviceAccountJson payload" });
@@ -186,18 +101,10 @@ export async function configureServiceAccountController(req: Request, res: Respo
     }
 
     // Save to disk
-    fs.writeFileSync(SERVICE_ACCOUNT_FILE, JSON.stringify(parsed, null, 2), "utf8");
+    fs.writeFileSync(getServiceAccountFilePath(), JSON.stringify(parsed, null, 2), "utf8");
 
     // Re-initialize Firebase Admin
-    const apps = getApps();
-    for (const app of apps) {
-      await deleteApp(app).catch(() => {});
-    }
-
-    adminApp = initializeApp({
-      credential: cert(parsed),
-      projectId: parsed.project_id || FIREBASE_PROJECT_ID
-    });
+    await reinitializeFirebaseAdminWithCert(parsed);
 
     console.log("[Firebase Admin] Successfully configured and initialized service account for:", parsed.project_id);
 
@@ -213,26 +120,25 @@ export async function configureServiceAccountController(req: Request, res: Respo
 
 /**
  * Register or update an admin device FCM token
- * Stored in:
- * 1. Persistent in-memory map & disk cache
- * 2. Firestore collection `admin_device_tokens` (if authenticated)
  */
-export async function registerDeviceTokenController(req: Request, res: Response) {
+export async function registerDeviceTokenController(req: AuthenticatedAdminRequest, res: Response) {
   try {
-    const { token, adminEmail, deviceType, browser, platform, userAgent } = req.body;
+    const { token, deviceType, browser, platform, userAgent } = req.body;
 
-    if (!token || typeof token !== "string") {
+    if (!token || typeof token !== "string" || token.length > 4096) {
       return res.status(400).json({ error: "Missing or invalid device token" });
     }
+
+    const adminEmail = req.adminUser?.email || "admin@zypsomart.com";
 
     // 1. Save in server local persistent memory & disk
     const info: DeviceTokenInfo = {
       token,
-      adminEmail: adminEmail || "admin@zypsomart.com",
-      deviceType: deviceType || "desktop",
-      browser: browser || "Unknown",
-      platform: platform || "Unknown",
-      userAgent: (userAgent || "").substring(0, 200),
+      adminEmail,
+      deviceType: String(deviceType || "desktop").slice(0, 40),
+      browser: String(browser || "Unknown").slice(0, 60),
+      platform: String(platform || "Unknown").slice(0, 60),
+      userAgent: String(userAgent || "").substring(0, 200),
       enabled: true,
       loggedIn: true,
       updatedAt: new Date().toISOString()
@@ -379,7 +285,7 @@ export async function hasOrderBeenAlerted(orderId: string): Promise<boolean> {
   }
 
   try {
-    const url = `${FIRESTORE_REST_BASE}/adminAlerts/${encodeURIComponent(orderId)}?key=${FIREBASE_API_KEY}`;
+    const url = `${FIRESTORE_REST_BASE}/adminAlerts/${encodeURIComponent(orderId)}?key=${FIREBASE_WEB_API_KEY}`;
     const res = await fetch(url);
     if (res.status === 200) {
       alertedOrderIdsCache.add(orderId);
@@ -412,7 +318,7 @@ export async function recordOrderAlert(orderId: string, details: { customerName?
   }
 
   try {
-    const url = `${FIRESTORE_REST_BASE}/adminAlerts/${encodeURIComponent(orderId)}?key=${FIREBASE_API_KEY}`;
+    const url = `${FIRESTORE_REST_BASE}/adminAlerts/${encodeURIComponent(orderId)}?key=${FIREBASE_WEB_API_KEY}`;
     await fetch(url, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -522,9 +428,7 @@ export async function sendFCMPush(
             { action: "accept", title: "✅ Accept Order" }
           ]
         },
-        fcmOptions: {
-          link: targetUrl
-        }
+        ...(targetUrl.startsWith("https://") ? { fcmOptions: { link: targetUrl } } : {})
       }
     };
 
