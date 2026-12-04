@@ -41,6 +41,7 @@ import {
 } from "./adminAuth.js";
 import {
   listPushCustomersController,
+  listPushProductsController,
   sendPushNotificationController,
   getPushHistoryController,
   registerCustomerFcmTokenController,
@@ -134,6 +135,7 @@ export function createApiApp(): Express {
 
   // Protected Customer Push Notification Management Endpoints (FCM HTTP v1 via Firebase Admin SDK)
   app.get("/api/admin/push/customers", requireAdminAuth, listPushCustomersController);
+  app.get("/api/admin/push/products", requireAdminAuth, listPushProductsController);
   app.post("/api/admin/push/send", requireAdminAuth, sendPushNotificationController);
   app.get("/api/admin/push/history", requireAdminAuth, getPushHistoryController);
 

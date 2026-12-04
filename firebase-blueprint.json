@@ -38,6 +38,7 @@
       "description": "Store inventory product item with pricing and offer configuration",
       "type": "object",
       "properties": {
+        "slug": { "type": "string" },
         "name": { "type": "string" },
         "category": { "type": "string" },
         "price": { "type": "number" },
@@ -121,6 +122,9 @@
         "message": { "type": "string" },
         "imageUrl": { "type": "string" },
         "clickUrl": { "type": "string" },
+        "productId": { "type": "string" },
+        "productSlug": { "type": "string" },
+        "productName": { "type": "string" },
         "targetType": { "type": "string", "enum": ["all", "selected"] },
         "targetCustomerCount": { "type": "number" },
         "totalTokensTargeted": { "type": "number" },

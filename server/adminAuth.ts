@@ -23,12 +23,23 @@ const DEFAULT_AUTHORIZED_ADMIN_EMAILS = [
   "sonkarrajeevkumar36@gmail.com"
 ];
 
+function stripWrappingQuotes(val: string): string {
+  const trimmed = val.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 export function getAuthorizedAdminEmails(): string[] {
-  const envList = process.env.ADMIN_EMAILS || process.env.ADMIN_EMAIL || "";
-  if (envList.trim()) {
+  const envList = stripWrappingQuotes(process.env.ADMIN_EMAILS || process.env.ADMIN_EMAIL || "");
+  if (envList) {
     const parsed = envList
       .split(",")
-      .map((s) => s.trim().toLowerCase())
+      .map((s) => stripWrappingQuotes(s).toLowerCase())
       .filter(Boolean);
     if (parsed.length > 0) return parsed;
   }
@@ -45,13 +56,16 @@ export function isAuthorizedAdminEmail(email?: string | null): boolean {
 // ============================================================================
 // 2. Cryptographic PIN Storage & Verification (scrypt + timingSafeEqual)
 // ============================================================================
-// Pre-computed salted scrypt hash for the existing store PIN when no env override is supplied.
+// Pre-computed salted scrypt hash for the default 4-digit PIN (6823) when no env override is supplied.
 const DEFAULT_PIN_HASH_RECORD =
   "scrypt$dfc78f97c55fd4dc38b8bb853b006095$41cb1aecf27d1c1cff73786e12aa319bcefea2253027ced37a8f064aeb8c5e4ab073223b3e479f9b3aa398003521c2f88033ddb9fbaf3c9a10152a8044a662c2";
 
-let runtimeEnvPinHash: string | null = null;
+let cachedRuntimeRawPinSource: string | null = null;
+let cachedRuntimePinHash: string | null = null;
+let warnedPlainEnvPinHash = false;
 
 const SCRYPT_HASH_REGEX = /^scrypt\$[0-9a-f]{32,64}\$[0-9a-f]{128}$/i;
+const NUMERIC_PIN_REGEX = /^\d{4,8}$/;
 
 export function isValidScryptHashFormat(record: string): boolean {
   return SCRYPT_HASH_REGEX.test(record.trim());
@@ -80,44 +94,68 @@ export function verifyHashedPin(rawPin: string, storedRecord: string): boolean {
   }
 }
 
+function normalizePinEnvValue(raw: string): string {
+  return stripWrappingQuotes(raw)
+    .replace(/\\\$/g, "$")
+    .replace(/\s+/g, "");
+}
+
 export function getAdminAuthEnvDiagnostics(): {
   pinHashConfigured: boolean;
   pinHashValidFormat: boolean;
   sessionSecretConfigured: boolean;
   sessionSecretValidLength: boolean;
 } {
-  const rawPinHash = (process.env.ADMIN_PIN_HASH || "").trim();
-  const rawSessionSecret = (process.env.ADMIN_SESSION_SECRET || "").trim();
+  const rawPinHash = normalizePinEnvValue(process.env.ADMIN_PIN_HASH || "");
+  const rawSessionSecret = stripWrappingQuotes(process.env.ADMIN_SESSION_SECRET || "");
   return {
     pinHashConfigured: rawPinHash.length > 0,
-    pinHashValidFormat: rawPinHash.length === 0 ? true : isValidScryptHashFormat(rawPinHash),
+    pinHashValidFormat:
+      rawPinHash.length === 0
+        ? true
+        : isValidScryptHashFormat(rawPinHash) || NUMERIC_PIN_REGEX.test(rawPinHash),
     sessionSecretConfigured: rawSessionSecret.length > 0,
     sessionSecretValidLength: rawSessionSecret.length === 0 ? true : rawSessionSecret.length >= 32
   };
 }
 
+function getOrHashRuntimePin(rawPin: string): string {
+  if (cachedRuntimePinHash && cachedRuntimeRawPinSource === rawPin) {
+    return cachedRuntimePinHash;
+  }
+  cachedRuntimeRawPinSource = rawPin;
+  cachedRuntimePinHash = hashPin(rawPin);
+  return cachedRuntimePinHash;
+}
+
 function getStoredPinHashRecord(): { ok: true; hash: string } | { ok: false; error: string } {
-  const envHash = (process.env.ADMIN_PIN_HASH || "").trim();
+  const envHash = normalizePinEnvValue(process.env.ADMIN_PIN_HASH || "");
   if (envHash) {
-    if (!isValidScryptHashFormat(envHash)) {
-      console.error(
-        "[Admin Auth] CRITICAL: ADMIN_PIN_HASH is malformed or plain-text. Expected format: scrypt$<32-hex-salt>$<128-hex-key>. Refusing to fall back to default PIN."
-      );
-      return {
-        ok: false,
-        error:
-          "Server ADMIN_PIN_HASH environment variable is invalid or plain-text. Set ADMIN_PIN_HASH to a salted scrypt hash (scrypt$<salt>$<hash>)."
-      };
+    if (isValidScryptHashFormat(envHash)) {
+      return { ok: true, hash: envHash };
     }
-    return { ok: true, hash: envHash };
+    if (NUMERIC_PIN_REGEX.test(envHash)) {
+      if (!warnedPlainEnvPinHash) {
+        warnedPlainEnvPinHash = true;
+        console.warn(
+          "[Admin Auth] Notice: ADMIN_PIN_HASH contains a numeric PIN; hashing in memory with salted scrypt. Recommend replacing ADMIN_PIN_HASH with the pre-computed scrypt$... hash in production."
+        );
+      }
+      return { ok: true, hash: getOrHashRuntimePin(envHash) };
+    }
+    console.error(
+      "[Admin Auth] CRITICAL: ADMIN_PIN_HASH is malformed. Expected scrypt$<32-hex-salt>$<128-hex-key>."
+    );
+    return {
+      ok: false,
+      error:
+        "Server ADMIN_PIN_HASH environment variable is invalid. Set ADMIN_PIN_HASH to a salted scrypt hash (scrypt$<salt>$<hash>)."
+    };
   }
 
-  const envPin = (process.env.ADMIN_PIN || "").trim();
+  const envPin = stripWrappingQuotes(process.env.ADMIN_PIN || "");
   if (envPin) {
-    if (!runtimeEnvPinHash) {
-      runtimeEnvPinHash = hashPin(envPin);
-    }
-    return { ok: true, hash: runtimeEnvPinHash };
+    return { ok: true, hash: getOrHashRuntimePin(envPin) };
   }
 
   const pinFile = path.join(getSafeDataDir(), "admin_pin.json");
@@ -156,20 +194,28 @@ export const ADMIN_SESSION_HEADER_NAME = "x-admin-session";
 
 let cachedSessionSecret: string | null = null;
 let cachedEnvSessionSecretSnapshot: string | undefined = undefined;
+let warnedShortSessionSecret = false;
 
 function getSessionSecret(): string {
-  const envSecret = (process.env.ADMIN_SESSION_SECRET || "").trim();
+  const envSecret = stripWrappingQuotes(process.env.ADMIN_SESSION_SECRET || "");
   if (envSecret) {
-    if (envSecret.length < 32) {
-      console.error(
-        "[Admin Auth] CRITICAL: ADMIN_SESSION_SECRET is shorter than 32 characters. Generate a 64+ hex char random secret."
-      );
-      throw new Error("Server ADMIN_SESSION_SECRET must be at least 32 characters long.");
-    }
     if (cachedSessionSecret && cachedEnvSessionSecretSnapshot === envSecret) {
       return cachedSessionSecret;
     }
-    cachedSessionSecret = envSecret;
+    if (envSecret.length < 32) {
+      if (!warnedShortSessionSecret) {
+        warnedShortSessionSecret = true;
+        console.warn(
+          "[Admin Auth] Notice: ADMIN_SESSION_SECRET is shorter than 32 characters; deriving a 256-bit HMAC key. Upgrade to a 64+ hex char random secret."
+        );
+      }
+      cachedSessionSecret = crypto
+        .createHmac("sha256", envSecret)
+        .update(`zypso-session-key:${FIREBASE_PROJECT_ID}`)
+        .digest("hex");
+    } else {
+      cachedSessionSecret = envSecret;
+    }
     cachedEnvSessionSecretSnapshot = envSecret;
     return cachedSessionSecret;
   }
@@ -381,6 +427,7 @@ async function isSessionRevokedInFirestore(sid: string): Promise<boolean> {
 // 4. Brute-Force Rate Limiting, Lockout & Security Audit Logging
 // ============================================================================
 const MAX_ATTEMPTS = 5;
+const MAX_IP_LOGIN_ABUSE_ATTEMPTS = 20;
 const ATTEMPT_WINDOW_MS = 15 * 60 * 1000;
 const LOCKOUT_DURATION_MS = 15 * 60 * 1000;
 
@@ -404,11 +451,14 @@ export function getClientIp(req: Request): string {
   return socketIp;
 }
 
-function getLockStatusForKey(key: string): { locked: boolean; retryAfterSeconds: number; remainingAttempts: number } {
+function getLockStatusForKey(
+  key: string,
+  maxAttempts: number = MAX_ATTEMPTS
+): { locked: boolean; retryAfterSeconds: number; remainingAttempts: number } {
   const now = Date.now();
   const rec = attemptBuckets.get(key);
   if (!rec) {
-    return { locked: false, retryAfterSeconds: 0, remainingAttempts: MAX_ATTEMPTS };
+    return { locked: false, retryAfterSeconds: 0, remainingAttempts: maxAttempts };
   }
   if (rec.lockedUntil > now) {
     return {
@@ -419,26 +469,29 @@ function getLockStatusForKey(key: string): { locked: boolean; retryAfterSeconds:
   }
   if (now - rec.firstAttemptAt > ATTEMPT_WINDOW_MS) {
     attemptBuckets.delete(key);
-    return { locked: false, retryAfterSeconds: 0, remainingAttempts: MAX_ATTEMPTS };
+    return { locked: false, retryAfterSeconds: 0, remainingAttempts: maxAttempts };
   }
   return {
     locked: false,
     retryAfterSeconds: 0,
-    remainingAttempts: Math.max(0, MAX_ATTEMPTS - rec.count)
+    remainingAttempts: Math.max(0, maxAttempts - rec.count)
   };
 }
 
-function recordFailureForKey(key: string): { locked: boolean; retryAfterSeconds: number; remainingAttempts: number } {
+function recordFailureForKey(
+  key: string,
+  maxAttempts: number = MAX_ATTEMPTS
+): { locked: boolean; retryAfterSeconds: number; remainingAttempts: number } {
   const now = Date.now();
   const existing = attemptBuckets.get(key);
   if (!existing || now - existing.firstAttemptAt > ATTEMPT_WINDOW_MS) {
     const next: AttemptRecord = { count: 1, firstAttemptAt: now, lockedUntil: 0 };
     attemptBuckets.set(key, next);
-    return { locked: false, retryAfterSeconds: 0, remainingAttempts: MAX_ATTEMPTS - 1 };
+    return { locked: false, retryAfterSeconds: 0, remainingAttempts: maxAttempts - 1 };
   }
 
   existing.count += 1;
-  if (existing.count >= MAX_ATTEMPTS) {
+  if (existing.count >= maxAttempts) {
     existing.lockedUntil = now + LOCKOUT_DURATION_MS;
     return {
       locked: true,
@@ -450,7 +503,7 @@ function recordFailureForKey(key: string): { locked: boolean; retryAfterSeconds:
   return {
     locked: false,
     retryAfterSeconds: 0,
-    remainingAttempts: Math.max(0, MAX_ATTEMPTS - existing.count)
+    remainingAttempts: Math.max(0, maxAttempts - existing.count)
   };
 }
 
@@ -459,13 +512,35 @@ function clearFailuresForKey(key: string): void {
 }
 
 export function checkAuthRateLimit(scope: "login" | "pin", ip: string, identifier?: string) {
-  const ipKey = `${scope}:ip:${ip}`;
-  const ipStatus = getLockStatusForKey(ipKey);
+  if (scope === "login" && identifier) {
+    const cleanId = identifier.trim().toLowerCase();
+    const pairStatus = getLockStatusForKey(`login:pair:${ip}:${cleanId}`, MAX_ATTEMPTS);
+    if (pairStatus.locked) return pairStatus;
+
+    const idStatus = getLockStatusForKey(`login:id:${cleanId}`, MAX_ATTEMPTS);
+    if (idStatus.locked) return idStatus;
+
+    const ipAbuseStatus = getLockStatusForKey(`login:ip:${ip}`, MAX_IP_LOGIN_ABUSE_ATTEMPTS);
+    if (ipAbuseStatus.locked) return ipAbuseStatus;
+
+    return {
+      locked: false,
+      retryAfterSeconds: 0,
+      remainingAttempts: Math.min(
+        pairStatus.remainingAttempts,
+        idStatus.remainingAttempts,
+        ipAbuseStatus.remainingAttempts
+      )
+    };
+  }
+
+  const ipLimit = scope === "login" ? MAX_IP_LOGIN_ABUSE_ATTEMPTS : MAX_ATTEMPTS;
+  const ipStatus = getLockStatusForKey(`${scope}:ip:${ip}`, ipLimit);
   if (ipStatus.locked) return ipStatus;
 
   if (identifier) {
     const idKey = `${scope}:id:${identifier.trim().toLowerCase()}`;
-    const idStatus = getLockStatusForKey(idKey);
+    const idStatus = getLockStatusForKey(idKey, MAX_ATTEMPTS);
     if (idStatus.locked) return idStatus;
     return {
       locked: false,
@@ -478,13 +553,27 @@ export function checkAuthRateLimit(scope: "login" | "pin", ip: string, identifie
 }
 
 export function recordAuthFailure(scope: "login" | "pin", ip: string, identifier?: string) {
-  const ipRes = recordFailureForKey(`${scope}:ip:${ip}`);
+  const ipLimit = scope === "login" ? MAX_IP_LOGIN_ABUSE_ATTEMPTS : MAX_ATTEMPTS;
+  const ipRes = recordFailureForKey(`${scope}:ip:${ip}`, ipLimit);
   if (identifier) {
-    const idRes = recordFailureForKey(`${scope}:id:${identifier.trim().toLowerCase()}`);
+    const cleanId = identifier.trim().toLowerCase();
+    const idRes = recordFailureForKey(`${scope}:id:${cleanId}`, MAX_ATTEMPTS);
+    const pairRes =
+      scope === "login"
+        ? recordFailureForKey(`login:pair:${ip}:${cleanId}`, MAX_ATTEMPTS)
+        : idRes;
     return {
-      locked: ipRes.locked || idRes.locked,
-      retryAfterSeconds: Math.max(ipRes.retryAfterSeconds, idRes.retryAfterSeconds),
-      remainingAttempts: Math.min(ipRes.remainingAttempts, idRes.remainingAttempts)
+      locked: ipRes.locked || idRes.locked || pairRes.locked,
+      retryAfterSeconds: Math.max(
+        ipRes.retryAfterSeconds,
+        idRes.retryAfterSeconds,
+        pairRes.retryAfterSeconds
+      ),
+      remainingAttempts: Math.min(
+        ipRes.remainingAttempts,
+        idRes.remainingAttempts,
+        pairRes.remainingAttempts
+      )
     };
   }
   return ipRes;
@@ -493,7 +582,11 @@ export function recordAuthFailure(scope: "login" | "pin", ip: string, identifier
 export function clearAuthFailures(scope: "login" | "pin", ip: string, identifier?: string) {
   clearFailuresForKey(`${scope}:ip:${ip}`);
   if (identifier) {
-    clearFailuresForKey(`${scope}:id:${identifier.trim().toLowerCase()}`);
+    const cleanId = identifier.trim().toLowerCase();
+    clearFailuresForKey(`${scope}:id:${cleanId}`);
+    if (scope === "login") {
+      clearFailuresForKey(`login:pair:${ip}:${cleanId}`);
+    }
   }
 }
 
@@ -838,7 +931,10 @@ export async function requireAdminAuth(
  * Verifies admin authorization and checks if an active server PIN session cookie/header is valid.
  */
 export async function getAdminSessionController(req: AuthenticatedAdminRequest, res: Response): Promise<void> {
+  const ip = getClientIp(req);
   const adminUser = req.adminUser!;
+  clearAuthFailures("login", ip, adminUser.email || adminUser.uid);
+
   const rawSession = extractAdminSessionToken(req);
   const sessionCheck = verifyAdminSessionToken(rawSession, adminUser.uid);
 

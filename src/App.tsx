@@ -3,6 +3,7 @@ import {
   signInWithEmailAndPassword,
   signInWithPopup,
   GoogleAuthProvider,
+  sendPasswordResetEmail,
   onAuthStateChanged,
   signOut,
   User
@@ -507,7 +508,9 @@ function AdminDashboard() {
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [authError, setAuthError] = useState("");
+  const [authNotice, setAuthNotice] = useState("");
   const [authLoading, setAuthLoading] = useState(false);
+  const [resetLoading, setResetLoading] = useState(false);
 
   // Server-verified PIN states
   const [pin, setPin] = useState("");
@@ -1196,12 +1199,18 @@ function AdminDashboard() {
             clearAdminSessionToken();
             setIsPinVerified(false);
           }
-        } else {
+        } else if (sessionRes.status === 401 || sessionRes.status === 403) {
           clearAdminSessionToken();
           setUser(null);
           setIsPinVerified(false);
           setAuthError(sessionData?.error || "Unable to verify admin authorization.");
           await signOut(auth).catch(() => {});
+        } else {
+          // Transient server error: keep PIN gate closed without discarding Firebase login
+          clearAdminSessionToken();
+          setUser(currentUser);
+          setIsPinVerified(false);
+          setPinError(sessionData?.error || "Temporary server verification issue. Please retry.");
         }
       } catch {
         // Fail closed if backend verification fails
@@ -1623,6 +1632,7 @@ function AdminDashboard() {
 
     setAuthLoading(true);
     setAuthError("");
+    setAuthNotice("");
     try {
       // Pre-check server login rate limit / temporary lockout
       const limitCheck = await fetch("/api/admin/auth/login-status", {
@@ -1670,6 +1680,36 @@ function AdminDashboard() {
     await performEmailSignIn(email, password);
   };
 
+  const handleForgotPassword = async () => {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail) {
+      setAuthError("Enter your admin email address first, then click Forgot / Set Password.");
+      setAuthNotice("");
+      return;
+    }
+    setResetLoading(true);
+    setAuthError("");
+    setAuthNotice("");
+    try {
+      await sendPasswordResetEmail(auth, cleanEmail);
+      setAuthNotice(
+        `If an account exists for ${cleanEmail}, a password reset/setup email has been sent. You can also sign in with Google if that email uses Google Sign-In.`
+      );
+    } catch (err: any) {
+      if (err?.code === "auth/invalid-email") {
+        setAuthError("Please enter a valid email address.");
+      } else if (err?.code === "auth/too-many-requests") {
+        setAuthError("Too many reset requests. Please wait a minute and try again.");
+      } else {
+        setAuthNotice(
+          `If an account exists for ${cleanEmail}, a password reset/setup email has been sent.`
+        );
+      }
+    } finally {
+      setResetLoading(false);
+    }
+  };
+
   // Sign In with Google
   const handleGoogleSignIn = async () => {
     setAuthLoading(true);
@@ -1700,18 +1740,27 @@ function AdminDashboard() {
     setPinError("");
 
     try {
-      const idToken = await auth.currentUser.getIdToken();
-      const res = await fetch("/api/admin/auth/verify-pin", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${idToken}`
-        },
-        credentials: "include",
-        body: JSON.stringify({ pin: cleanPin })
-      });
+      const submitPinWithToken = async (forceRefresh: boolean) => {
+        const idToken = await auth.currentUser!.getIdToken(forceRefresh);
+        return fetch("/api/admin/auth/verify-pin", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${idToken}`
+          },
+          credentials: "include",
+          body: JSON.stringify({ pin: cleanPin })
+        });
+      };
 
-      const data = await res.json().catch(() => ({}));
+      let res = await submitPinWithToken(false);
+      let data = await res.json().catch(() => ({}));
+
+      if (res.status === 401 && data?.error?.includes("Authentication required")) {
+        res = await submitPinWithToken(true);
+        data = await res.json().catch(() => ({}));
+      }
+
       if (res.ok && data.verified && data.sessionToken) {
         setAdminSessionToken(data.sessionToken);
         setIsPinVerified(true);
@@ -3182,9 +3231,19 @@ function AdminDashboard() {
               />
             </div>
             <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">
-                Password
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-sm font-medium text-slate-700">
+                  Password
+                </label>
+                <button
+                  type="button"
+                  onClick={handleForgotPassword}
+                  disabled={authLoading || resetLoading}
+                  className="text-xs font-semibold text-emerald-600 hover:text-emerald-700 disabled:opacity-50 cursor-pointer"
+                >
+                  {resetLoading ? "Sending..." : "Forgot / Set Password?"}
+                </button>
+              </div>
               <div className="relative">
                 <input
                   type={showPassword ? "text" : "password"}
@@ -3193,6 +3252,7 @@ function AdminDashboard() {
                   onChange={(e) => {
                     setPassword(e.target.value);
                     if (authError) setAuthError("");
+                    if (authNotice) setAuthNotice("");
                   }}
                   className="w-full px-4 py-3 pr-11 rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 focus:border-transparent outline-none transition-all"
                   placeholder="••••••••"
@@ -3208,6 +3268,12 @@ function AdminDashboard() {
                 </button>
               </div>
             </div>
+
+            {authNotice && (
+              <p className="text-emerald-700 text-sm bg-emerald-50 p-3 rounded-lg border border-emerald-200 leading-relaxed">
+                {authNotice}
+              </p>
+            )}
 
             {authError && (
               <p className="text-red-600 text-sm bg-red-50 p-3 rounded-lg border border-red-100 leading-relaxed">
