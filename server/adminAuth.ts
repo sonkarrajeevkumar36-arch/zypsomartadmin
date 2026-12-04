@@ -62,7 +62,6 @@ const DEFAULT_PIN_HASH_RECORD =
 
 let cachedRuntimeRawPinSource: string | null = null;
 let cachedRuntimePinHash: string | null = null;
-let warnedPlainEnvPinHash = false;
 
 const SCRYPT_HASH_REGEX = /^scrypt\$[0-9a-f]{32,64}\$[0-9a-f]{128}$/i;
 const NUMERIC_PIN_REGEX = /^\d{4,8}$/;
@@ -94,26 +93,17 @@ export function verifyHashedPin(rawPin: string, storedRecord: string): boolean {
   }
 }
 
-function normalizePinEnvValue(raw: string): string {
-  return stripWrappingQuotes(raw)
-    .replace(/\\\$/g, "$")
-    .replace(/\s+/g, "");
-}
-
 export function getAdminAuthEnvDiagnostics(): {
-  pinHashConfigured: boolean;
-  pinHashValidFormat: boolean;
+  adminPinConfigured: boolean;
+  adminPinValidFormat: boolean;
   sessionSecretConfigured: boolean;
   sessionSecretValidLength: boolean;
 } {
-  const rawPinHash = normalizePinEnvValue(process.env.ADMIN_PIN_HASH || "");
+  const rawAdminPin = stripWrappingQuotes(process.env.ADMIN_PIN || "").replace(/\s+/g, "");
   const rawSessionSecret = stripWrappingQuotes(process.env.ADMIN_SESSION_SECRET || "");
   return {
-    pinHashConfigured: rawPinHash.length > 0,
-    pinHashValidFormat:
-      rawPinHash.length === 0
-        ? true
-        : isValidScryptHashFormat(rawPinHash) || NUMERIC_PIN_REGEX.test(rawPinHash),
+    adminPinConfigured: rawAdminPin.length > 0,
+    adminPinValidFormat: rawAdminPin.length === 0 ? true : NUMERIC_PIN_REGEX.test(rawAdminPin),
     sessionSecretConfigured: rawSessionSecret.length > 0,
     sessionSecretValidLength: rawSessionSecret.length === 0 ? true : rawSessionSecret.length >= 32
   };
@@ -129,58 +119,17 @@ function getOrHashRuntimePin(rawPin: string): string {
 }
 
 function getStoredPinHashRecord(): { ok: true; hash: string } | { ok: false; error: string } {
-  const envHash = normalizePinEnvValue(process.env.ADMIN_PIN_HASH || "");
-  if (envHash) {
-    if (isValidScryptHashFormat(envHash)) {
-      return { ok: true, hash: envHash };
-    }
-    if (NUMERIC_PIN_REGEX.test(envHash)) {
-      if (!warnedPlainEnvPinHash) {
-        warnedPlainEnvPinHash = true;
-        console.warn(
-          "[Admin Auth] Notice: ADMIN_PIN_HASH contains a numeric PIN; hashing in memory with salted scrypt. Recommend replacing ADMIN_PIN_HASH with the pre-computed scrypt$... hash in production."
-        );
-      }
-      return { ok: true, hash: getOrHashRuntimePin(envHash) };
-    }
-    console.error(
-      "[Admin Auth] CRITICAL: ADMIN_PIN_HASH is malformed. Expected scrypt$<32-hex-salt>$<128-hex-key>."
-    );
-    return {
-      ok: false,
-      error:
-        "Server ADMIN_PIN_HASH environment variable is invalid. Set ADMIN_PIN_HASH to a salted scrypt hash (scrypt$<salt>$<hash>)."
-    };
-  }
-
-  const envPin = stripWrappingQuotes(process.env.ADMIN_PIN || "");
+  const envPin = stripWrappingQuotes(process.env.ADMIN_PIN || "").replace(/\s+/g, "");
   if (envPin) {
+    if (!NUMERIC_PIN_REGEX.test(envPin)) {
+      console.error("[Admin Auth] CRITICAL: ADMIN_PIN must be a 4-digit numeric code.");
+      return {
+        ok: false,
+        error: "Server ADMIN_PIN environment variable must be a 4-digit numeric code (for example, 6823)."
+      };
+    }
     return { ok: true, hash: getOrHashRuntimePin(envPin) };
   }
-
-  const pinFile = path.join(getSafeDataDir(), "admin_pin.json");
-  try {
-    if (fs.existsSync(pinFile)) {
-      const parsed = JSON.parse(fs.readFileSync(pinFile, "utf8"));
-      if (typeof parsed?.hash === "string" && isValidScryptHashFormat(parsed.hash)) {
-        return { ok: true, hash: parsed.hash };
-      }
-    } else {
-      fs.writeFileSync(
-        pinFile,
-        JSON.stringify(
-          {
-            algorithm: "scrypt",
-            hash: DEFAULT_PIN_HASH_RECORD,
-            updatedAt: new Date().toISOString()
-          },
-          null,
-          2
-        ),
-        "utf8"
-      );
-    }
-  } catch {}
 
   return { ok: true, hash: DEFAULT_PIN_HASH_RECORD };
 }

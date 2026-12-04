@@ -1,4 +1,4 @@
-import React, { Component, useState, useEffect, useRef, useMemo, ErrorInfo, ReactNode } from "react";
+import React, { Component, Suspense, lazy, useState, useEffect, useRef, useMemo, ErrorInfo, ReactNode } from "react";
 import {
   signInWithEmailAndPassword,
   signInWithPopup,
@@ -77,9 +77,15 @@ import { motion, AnimatePresence } from "motion/react";
 import appLogo from "./assets/images/logo.png";
 import { auth, db } from "./firebase";
 import { Order, Product, Category } from "./types";
-import { InvoiceModal } from "./components/InvoiceModal";
-import { AnalyticsView } from "./components/AnalyticsView";
-import { PushNotificationsView } from "./components/PushNotificationsView";
+const InvoiceModal = lazy(() =>
+  import("./components/InvoiceModal").then((m) => ({ default: m.InvoiceModal }))
+);
+const AnalyticsView = lazy(() =>
+  import("./components/AnalyticsView").then((m) => ({ default: m.AnalyticsView }))
+);
+const PushNotificationsView = lazy(() =>
+  import("./components/PushNotificationsView").then((m) => ({ default: m.PushNotificationsView }))
+);
 import { alarmAudio } from "./utils/alarmAudio";
 import {
   adminFetch,
@@ -737,6 +743,15 @@ function AdminDashboard() {
   // Action loading states
   const [toast, setToast] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const [updatingOrders, setUpdatingOrders] = useState<Record<string, boolean>>({});
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const testCountdownTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (testCountdownTimerRef.current) clearInterval(testCountdownTimerRef.current);
+    };
+  }, []);
 
   // PWA Prompt capture & installed detection
   useEffect(() => {
@@ -1026,13 +1041,21 @@ function AdminDashboard() {
     setIsSendingTestPush(true);
     setTestPushResult(null);
 
+    if (testCountdownTimerRef.current) {
+      clearInterval(testCountdownTimerRef.current);
+      testCountdownTimerRef.current = null;
+    }
+
     if (delaySeconds > 0) {
       let remaining = delaySeconds;
       setTestNotificationCountdown(remaining);
-      const timer = setInterval(() => {
+      testCountdownTimerRef.current = setInterval(() => {
         remaining -= 1;
         if (remaining <= 0) {
-          clearInterval(timer);
+          if (testCountdownTimerRef.current) {
+            clearInterval(testCountdownTimerRef.current);
+            testCountdownTimerRef.current = null;
+          }
           setTestNotificationCountdown(null);
         } else {
           setTestNotificationCountdown(remaining);
@@ -1130,7 +1153,11 @@ function AdminDashboard() {
 
   const showNotification = (type: "success" | "error", text: string) => {
     setToast({ type, text });
-    setTimeout(() => setToast(null), 3500);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 3500);
   };
 
   const handleImgError = (e: React.SyntheticEvent<HTMLImageElement, Event>) => {
@@ -1166,12 +1193,18 @@ function AdminDashboard() {
       }
 
       try {
-        const idToken = await currentUser.getIdToken(true);
-        const sessionRes = await fetch("/api/admin/auth/session", {
-          method: "GET",
-          headers: { Authorization: `Bearer ${idToken}` },
-          credentials: "include"
-        });
+        const fetchSessionWithToken = async (forceRefresh: boolean) => {
+          const idToken = await currentUser.getIdToken(forceRefresh);
+          return fetch("/api/admin/auth/session", {
+            method: "GET",
+            headers: { Authorization: `Bearer ${idToken}` },
+            credentials: "include"
+          });
+        };
+        let sessionRes = await fetchSessionWithToken(false);
+        if (sessionRes.status === 401) {
+          sessionRes = await fetchSessionWithToken(true);
+        }
         const sessionData = await sessionRes.json().catch(() => ({}));
 
         if (sessionRes.status === 403 || sessionData?.unauthorized) {
@@ -1429,11 +1462,6 @@ function AdminDashboard() {
         parsed.forEach((item) => {
           if (item?.id) uniqueMap[item.id] = item;
         });
-        if (uniqueMap["sgSmeNc2e7qYYuXuTna1"]) {
-          deleteDoc(doc(db, "orders", "sgSmeNc2e7qYYuXuTna1")).catch(() => {});
-          adminFetch("/api/orders/sgSmeNc2e7qYYuXuTna1", { method: "DELETE" }).catch(() => {});
-          delete uniqueMap["sgSmeNc2e7qYYuXuTna1"];
-        }
         setOrders(Object.values(uniqueMap));
         setLoading(false);
       } catch (err) {
@@ -1451,11 +1479,6 @@ function AdminDashboard() {
             parsed.forEach((item) => {
               if (item?.id) uniqueMap[item.id] = item;
             });
-            if (uniqueMap["sgSmeNc2e7qYYuXuTna1"]) {
-              deleteDoc(doc(db, "orders", "sgSmeNc2e7qYYuXuTna1")).catch(() => {});
-              adminFetch("/api/orders/sgSmeNc2e7qYYuXuTna1", { method: "DELETE" }).catch(() => {});
-              delete uniqueMap["sgSmeNc2e7qYYuXuTna1"];
-            }
             const uniqueOrders = Object.values(uniqueMap);
 
             if (isInitialLoad.current) {
@@ -1807,10 +1830,15 @@ function AdminDashboard() {
   useEffect(() => {
     if (!user || !isPinVerified) return;
 
-    const verifyServerSession = async () => {
+    let lastSessionCheckAt = Date.now();
+    const verifyServerSession = async (forceCheck = false) => {
+      const now = Date.now();
+      if (!forceCheck && now - lastSessionCheckAt < 15000) return;
+      lastSessionCheckAt = now;
+
       try {
         const res = await adminFetch("/api/admin/auth/session");
-        if (!res.ok) {
+        if (res.status === 401 || res.status === 403) {
           clearAdminSessionToken();
           setIsPinVerified(false);
           setOrders([]);
@@ -1819,8 +1847,10 @@ function AdminDashboard() {
           }
           return;
         }
-        const data = await res.json().catch(() => ({}));
-        if (!data?.pinVerified || !data?.authorized) {
+        if (!res.ok) return; // Ignore transient 5xx responses
+
+        const data = await res.json().catch(() => null);
+        if (data && (!data.pinVerified || !data.authorized)) {
           clearAdminSessionToken();
           setIsPinVerified(false);
           setOrders([]);
@@ -1829,18 +1859,19 @@ function AdminDashboard() {
       } catch {}
     };
 
-    const interval = setInterval(verifyServerSession, 60000);
+    const interval = setInterval(() => verifyServerSession(true), 60000);
     const handleVisibility = () => {
       if (document.visibilityState === "visible") {
-        verifyServerSession();
+        verifyServerSession(false);
       }
     };
-    window.addEventListener("focus", verifyServerSession);
+    const handleFocus = () => verifyServerSession(false);
+    window.addEventListener("focus", handleFocus);
     document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
       clearInterval(interval);
-      window.removeEventListener("focus", verifyServerSession);
+      window.removeEventListener("focus", handleFocus);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, [user, isPinVerified]);
@@ -1877,11 +1908,15 @@ function AdminDashboard() {
     }
   }, [user, isPinVerified]);
 
-  // Optimized Shop Status sync: cached in localStorage & disk, synced on mount + focus
+  // Optimized Shop Status sync: cached in localStorage & disk, synced on mount + throttled focus
   useEffect(() => {
     let isMounted = true;
+    let lastShopSyncAt = 0;
 
-    const syncShopStatusFromApi = async () => {
+    const syncShopStatusFromApi = async (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastShopSyncAt < 10000) return;
+      lastShopSyncAt = now;
       try {
         const res = await fetch("/api/shop/status");
         if (res.ok && isMounted) {
@@ -1894,23 +1929,22 @@ function AdminDashboard() {
       } catch {}
     };
 
-    // Initial sync
-    syncShopStatusFromApi();
+    syncShopStatusFromApi(true);
 
-    // Check status only on window focus or visibility change without hammering the server
-    const handleFocusOrVisible = () => {
+    const handleVisibility = () => {
       if (document.visibilityState === "visible") {
-        syncShopStatusFromApi();
+        syncShopStatusFromApi(false);
       }
     };
+    const handleFocus = () => syncShopStatusFromApi(false);
 
-    window.addEventListener("focus", handleFocusOrVisible);
-    document.addEventListener("visibilitychange", handleFocusOrVisible);
+    window.addEventListener("focus", handleFocus);
+    document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
       isMounted = false;
-      window.removeEventListener("focus", handleFocusOrVisible);
-      document.removeEventListener("visibilitychange", handleFocusOrVisible);
+      window.removeEventListener("focus", handleFocus);
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, []);
 
@@ -2083,6 +2117,7 @@ function AdminDashboard() {
 
     try {
       let apiSuccess = false;
+      let apiRejected = false;
       let apiErrorMessage = "";
 
       // 1. Call the validated backend controller endpoint
@@ -2101,60 +2136,69 @@ function AdminDashboard() {
           })
         });
 
-        const result = await response.json();
+        const result = await response.json().catch(() => ({}));
         if (response.ok && result.success) {
           apiSuccess = true;
         } else {
           apiErrorMessage = result.error || "Backend transition error";
+          if (response.status === 400 || response.status === 401 || response.status === 403 || response.status === 404) {
+            apiRejected = true;
+          }
         }
       } catch (networkErr: any) {
         console.warn("[API] Endpoint network notice, falling back to direct Firestore:", networkErr);
       }
 
-      // 2. Direct Firestore update for instant real-time synchronization with Customer App
-      const orderRef = doc(db, "orders", orderId);
-      const updateData: Record<string, any> = {
-        status: normalizedTarget,
-        orderStatus: normalizedTarget,
-        updatedAt: now
-      };
-
-      if (normalizedTarget === "return_approved") {
-        updateData.returnStatus = "approved";
-        updateData.type = "return";
-        updateData.isReturned = true;
-        updateData.returnApprovedAt = now;
-      } else if (normalizedTarget === "return_rejected") {
-        updateData.returnStatus = "rejected";
-        updateData.type = "return";
-        updateData.returnRejectedAt = now;
-      } else if (normalizedTarget === "return_requested") {
-        updateData.returnStatus = "requested";
-        updateData.type = "return";
-        updateData.returnRequestedAt = now;
-      } else if (normalizedTarget === "accepted") {
-        updateData.acceptedAt = now;
-        updateData.acceptTime = now.toISOString();
-      } else if (normalizedTarget === "packaging") {
-        updateData.packagingAt = now;
-        updateData.packedAt = now;
-        updateData.packagingTime = now.toISOString();
-      } else if (normalizedTarget === "on_the_way") {
-        updateData.onTheWayAt = now;
-        updateData.dispatchedAt = now;
-        updateData.outForDeliveryAt = now;
-        updateData.onTheWayTime = now.toISOString();
-        updateData.deliveryStatus = "out_for_delivery";
-      } else if (normalizedTarget === "delivered") {
-        updateData.deliveredAt = now;
-        updateData.deliveredTime = now.toISOString();
-        updateData.isCompleted = true;
-        updateData.deliveryStatus = "delivered";
-      } else if (normalizedTarget === "cancelled") {
-        updateData.cancelledAt = now;
+      if (apiRejected) {
+        throw new Error(apiErrorMessage || "Order status update rejected by server.");
       }
 
-      await updateDoc(orderRef, updateData);
+      // 2. Fallback direct Firestore update only when backend did not confirm persistence
+      if (!apiSuccess) {
+        const orderRef = doc(db, "orders", orderId);
+        const updateData: Record<string, any> = {
+          status: normalizedTarget,
+          orderStatus: normalizedTarget,
+          updatedAt: now
+        };
+
+        if (normalizedTarget === "return_approved") {
+          updateData.returnStatus = "approved";
+          updateData.type = "return";
+          updateData.isReturned = true;
+          updateData.returnApprovedAt = now;
+        } else if (normalizedTarget === "return_rejected") {
+          updateData.returnStatus = "rejected";
+          updateData.type = "return";
+          updateData.returnRejectedAt = now;
+        } else if (normalizedTarget === "return_requested") {
+          updateData.returnStatus = "requested";
+          updateData.type = "return";
+          updateData.returnRequestedAt = now;
+        } else if (normalizedTarget === "accepted") {
+          updateData.acceptedAt = now;
+          updateData.acceptTime = now.toISOString();
+        } else if (normalizedTarget === "packaging") {
+          updateData.packagingAt = now;
+          updateData.packedAt = now;
+          updateData.packagingTime = now.toISOString();
+        } else if (normalizedTarget === "on_the_way") {
+          updateData.onTheWayAt = now;
+          updateData.dispatchedAt = now;
+          updateData.outForDeliveryAt = now;
+          updateData.onTheWayTime = now.toISOString();
+          updateData.deliveryStatus = "out_for_delivery";
+        } else if (normalizedTarget === "delivered") {
+          updateData.deliveredAt = now;
+          updateData.deliveredTime = now.toISOString();
+          updateData.isCompleted = true;
+          updateData.deliveryStatus = "delivered";
+        } else if (normalizedTarget === "cancelled") {
+          updateData.cancelledAt = now;
+        }
+
+        await updateDoc(orderRef, updateData);
+      }
 
       const defaultMsg =
         normalizedTarget === "accepted"
@@ -2607,9 +2651,8 @@ function AdminDashboard() {
           offerEnabled: true
         });
 
-        // Background refresh to keep in sync without full reload
-        fetchProducts(true);
-        fetchCategories(true);
+        productsLastFetchedRef.current = Date.now();
+        categoriesLastFetchedRef.current = Date.now();
       } else {
         throw new Error("Unable to save product to Firestore or server. Please check your connection.");
       }
@@ -2993,6 +3036,39 @@ function AdminDashboard() {
       revenue: revenueCount
     };
   }, [orders, products]);
+
+  const orderStatusCounts = useMemo(() => {
+    const counts: Record<string, number> = {
+      all: orders.length,
+      pending: 0,
+      accepted: 0,
+      packaging: 0,
+      on_the_way: 0,
+      delivered: 0,
+      cancelled: 0,
+      returns: 0
+    };
+    for (const ord of orders) {
+      if (isReturnOrder(ord)) {
+        counts.returns += 1;
+      } else {
+        const st = (ord.status || "pending").toLowerCase();
+        if (st in counts) counts[st] += 1;
+      }
+    }
+    return counts;
+  }, [orders]);
+
+  const productCategoryCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const p of products) {
+      const key = (p.category || "").trim().toLowerCase();
+      if (key) {
+        map.set(key, (map.get(key) || 0) + 1);
+      }
+    }
+    return map;
+  }, [products]);
 
   // Tab and Status filtered orders list
   const filteredOrders = useMemo(() => {
@@ -5680,11 +5756,19 @@ function AdminDashboard() {
           {/* Official Tax Invoice Modal (View, Download, Print) */}
           <AnimatePresence>
             {selectedOrderForInvoice && (
-              <InvoiceModal
-                order={selectedOrderForInvoice}
-                onClose={() => setSelectedOrderForInvoice(null)}
-                onNotify={showNotification}
-              />
+              <Suspense
+                fallback={
+                  <div className="fixed inset-0 z-[220] flex items-center justify-center bg-black/50 backdrop-blur-sm">
+                    <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-white" />
+                  </div>
+                }
+              >
+                <InvoiceModal
+                  order={selectedOrderForInvoice}
+                  onClose={() => setSelectedOrderForInvoice(null)}
+                  onNotify={showNotification}
+                />
+              </Suspense>
             )}
           </AnimatePresence>
 
@@ -5963,10 +6047,7 @@ function AdminDashboard() {
                           isAlarmEnabled ? "bg-emerald-600 justify-end" : "bg-slate-300 justify-start"
                         }`}
                       >
-                        <motion.div
-                          layout
-                          className="bg-white w-6 h-6 rounded-full shadow-md"
-                        />
+                        <div className="bg-white w-6 h-6 rounded-full shadow-md transition-transform" />
                       </button>
                     </div>
 
@@ -6189,16 +6270,7 @@ function AdminDashboard() {
                     { key: "cancelled", label: "Cancelled" },
                     { key: "returns", label: "Returns" }
                   ].map(({ key, label }) => {
-                    const count =
-                      key === "all"
-                        ? orders.length
-                        : key === "returns"
-                        ? orders.filter(isReturnOrder).length
-                        : orders.filter(
-                            (ord) =>
-                              !isReturnOrder(ord) &&
-                              (ord.status || "pending").toLowerCase() === key
-                          ).length;
+                    const count = orderStatusCounts[key] ?? 0;
 
                     const isActive = statusFilter === key;
                     return (
@@ -6289,13 +6361,10 @@ function AdminDashboard() {
                     const isReturnRejected = currentStatus === "return_rejected";
 
                     return (
-                      <motion.div
+                      <div
                         key={order.id}
                         id={`order-card-${order.id}`}
-                        layout
-                        initial={{ opacity: 0, y: 15 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        className={`bg-white rounded-2xl shadow-sm border overflow-hidden hover:shadow-md transition-all duration-300 ${
+                        className={`bg-white rounded-2xl shadow-sm border overflow-hidden hover:shadow-md transition-shadow duration-200 ${
                           isReturn
                             ? isReturnApproved
                               ? "border-emerald-300 ring-2 ring-emerald-50 bg-emerald-50/5"
@@ -6845,7 +6914,7 @@ function AdminDashboard() {
                             </div>
                           </div>
                         </div>
-                      </motion.div>
+                      </div>
                     );
                   })}
                 </div>
@@ -7185,20 +7254,36 @@ function AdminDashboard() {
               )}
             </div>
           ) : activeTab === "analytics" ? (
-            <AnalyticsView
-              orders={orders}
-              products={products}
-              searchQuery={searchQuery}
-              getTimestampMs={getTimestampMs}
-              normalizeStatus={normalizeStatus}
-              onRefresh={startOrdersSync}
-              onNavigateToOrders={() => setActiveTab("orders")}
-            />
+            <Suspense
+              fallback={
+                <div className="flex items-center justify-center h-64">
+                  <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-emerald-500" />
+                </div>
+              }
+            >
+              <AnalyticsView
+                orders={orders}
+                products={products}
+                searchQuery={searchQuery}
+                getTimestampMs={getTimestampMs}
+                normalizeStatus={normalizeStatus}
+                onRefresh={startOrdersSync}
+                onNavigateToOrders={() => setActiveTab("orders")}
+              />
+            </Suspense>
           ) : activeTab === "notifications" ? (
-            <PushNotificationsView
-              searchQuery={searchQuery}
-              showNotification={showNotification}
-            />
+            <Suspense
+              fallback={
+                <div className="flex items-center justify-center h-64">
+                  <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-emerald-500" />
+                </div>
+              }
+            >
+              <PushNotificationsView
+                searchQuery={searchQuery}
+                showNotification={showNotification}
+              />
+            </Suspense>
           ) : (
             /* TAB 2: PRODUCTS MANAGEMENT (With Offer Badges, Category Filter & Actions) */
             <div className="space-y-4">
@@ -7216,9 +7301,8 @@ function AdminDashboard() {
                   >
                     <option value="all">All Categories ({products.length})</option>
                     {categories.map((c) => {
-                      const count = products.filter(
-                        (p) => (p.category || "").trim().toLowerCase() === (c.name || "").trim().toLowerCase()
-                      ).length;
+                      const count =
+                        productCategoryCounts.get((c.name || "").trim().toLowerCase()) || 0;
                       return (
                         <option key={c.id} value={c.name}>
                           {c.name} {count > 0 ? `(${count})` : ""}
@@ -7274,12 +7358,9 @@ function AdminDashboard() {
                     const pricing = getProductPricing(prod);
 
                     return (
-                      <motion.div
+                      <div
                         key={prod.id}
-                        layout
-                        initial={{ opacity: 0, scale: 0.95 }}
-                        animate={{ opacity: 1, scale: 1 }}
-                        className={`bg-white rounded-2xl shadow-xs border overflow-hidden transition-all duration-300 group hover:shadow-md flex flex-col ${
+                        className={`bg-white rounded-2xl shadow-xs border overflow-hidden transition-shadow duration-200 group hover:shadow-md flex flex-col ${
                           prod.isAvailable
                             ? prod.isOffer && pricing.hasActiveOffer
                               ? "border-amber-300 ring-1 ring-amber-200/60"
@@ -7469,7 +7550,7 @@ function AdminDashboard() {
                             </button>
                           </div>
                         </div>
-                      </motion.div>
+                      </div>
                     );
                   })}
                 </div>

@@ -43,13 +43,29 @@ function extractStatus(fields: Record<string, any>): string {
   return (fields.status?.stringValue || fields.orderStatus?.stringValue || "pending").toLowerCase();
 }
 
+let restPermissionDenied = false;
+
 /**
  * Seed existing orders into memory on server boot so we NEVER blast alerts for historical orders
  */
 async function seedExistingOrders(): Promise<void> {
   try {
+    if (hasAdminServiceAccountCredentials()) {
+      const app = getFirebaseAdmin();
+      if (app) {
+        const snap = await getFirestore(app).collection("orders").limit(200).get();
+        snap.docs.forEach((d) => observedOrderIds.add(d.id));
+        console.log(`[Order Watcher] Seeded ${observedOrderIds.size} existing orders via Admin SDK.`);
+        return;
+      }
+    }
+
     const url = `${FIRESTORE_REST_BASE}/orders?key=${FIREBASE_WEB_API_KEY}&pageSize=100`;
     const response = await fetch(url);
+    if (response.status === 401 || response.status === 403) {
+      restPermissionDenied = true;
+      return;
+    }
     if (!response.ok) return;
 
     const data = await response.json();
@@ -123,15 +139,22 @@ async function processOrderCandidate(
 }
 
 /**
- * Poll Firestore REST API every 5 seconds as an ultra-reliable background loop
- * Works with zero native Firebase dependencies, guaranteed to run when app is closed!
+ * Fallback REST poll only when Admin SDK real-time listener is unavailable
  */
 async function checkRecentOrdersViaREST() {
-  if (!isInitialized) return;
+  if (!isInitialized || firestoreUnsubscribe || restPermissionDenied) return;
 
   try {
     const url = `${FIRESTORE_REST_BASE}/orders?key=${FIREBASE_WEB_API_KEY}&pageSize=20`;
     const response = await fetch(url);
+    if (response.status === 401 || response.status === 403) {
+      restPermissionDenied = true;
+      if (pollingInterval) {
+        clearInterval(pollingInterval);
+        pollingInterval = null;
+      }
+      return;
+    }
     if (!response.ok) return;
 
     const data = await response.json();
@@ -149,7 +172,7 @@ async function checkRecentOrdersViaREST() {
 
       await processOrderCandidate(orderId, customerName, total, status);
     }
-  } catch (err) {
+  } catch {
     // Non-blocking background log
   }
 }
@@ -160,7 +183,6 @@ async function checkRecentOrdersViaREST() {
  */
 function attachAdminFirestoreListener(): boolean {
   if (!hasAdminServiceAccountCredentials()) {
-    console.log("[Order Watcher] API key mode active. Background order monitoring loop running (5s intervals).");
     return false;
   }
 
@@ -189,17 +211,17 @@ function attachAdminFirestoreListener(): boolean {
           }
         });
       },
-      (error: any) => {
+      () => {
         if (firestoreUnsubscribe) {
           firestoreUnsubscribe();
           firestoreUnsubscribe = null;
         }
-        console.log("[Order Watcher] Admin onSnapshot unsubscribed. REST polling loop active for new orders.");
+        console.log("[Order Watcher] Admin onSnapshot unsubscribed.");
       }
     );
 
     return true;
-  } catch (err: any) {
+  } catch {
     return false;
   }
 }
@@ -210,18 +232,14 @@ function attachAdminFirestoreListener(): boolean {
 export async function startServerOrderWatcher() {
   console.log("[Order Watcher] Initializing Server-side New Order Alarm Service...");
 
-  // 1. Seed existing orders into memory
   await seedExistingOrders();
+  const hasRealtime = attachAdminFirestoreListener();
 
-  // 2. Attach real-time onSnapshot listener only if admin service account credentials exist
-  attachAdminFirestoreListener();
-
-  // 3. Start high-frequency REST polling loop (every 5 seconds) as guaranteed dual-redundant safety net
-  if (!pollingInterval) {
-    pollingInterval = setInterval(checkRecentOrdersViaREST, 5000);
+  if (!hasRealtime && !restPermissionDenied && !pollingInterval) {
+    pollingInterval = setInterval(checkRecentOrdersViaREST, 15000);
   }
 
-  console.log("[Order Watcher] Active! Monitoring for new orders 24/7 (closed-app alarm ready).");
+  console.log("[Order Watcher] Active! Monitoring for new orders 24/7.");
 }
 
 export function stopServerOrderWatcher() {
