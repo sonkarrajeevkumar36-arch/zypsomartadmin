@@ -46,6 +46,13 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
     0
   );
   const totalAmount = Number(order.total) || calculatedItemsTotal || 0;
+  const rawDelivery = order.deliveryCharge ?? order.deliveryFee;
+  const deliveryFee =
+    typeof rawDelivery === "number" && Number.isFinite(rawDelivery) && rawDelivery >= 0
+      ? rawDelivery
+      : 0;
+  const itemsSubtotal =
+    deliveryFee > 0 && totalAmount >= deliveryFee ? totalAmount - deliveryFee : totalAmount;
   const isPaid =
     (order.paymentMethod || "").toLowerCase().includes("online") ||
     (order.paymentMethod || "").toLowerCase().includes("razorpay") ||
@@ -329,12 +336,14 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
               <div className="flex justify-between text-slate-600">
                 <span>Items Subtotal:</span>
                 <span className="font-bold text-slate-900 font-mono">
-                  ₹{totalAmount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
+                  ₹{itemsSubtotal.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
                 </span>
               </div>
               <div className="flex justify-between text-slate-600">
                 <span>Delivery Charge:</span>
-                <span className="font-black text-emerald-600 uppercase text-[11px]">FREE</span>
+                <span className={`font-black uppercase text-[11px] ${deliveryFee === 0 ? "text-emerald-600" : "text-slate-900 font-mono"}`}>
+                  {deliveryFee === 0 ? "FREE" : `₹${deliveryFee.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`}
+                </span>
               </div>
               <div className="flex justify-between text-slate-600">
                 <span>GST (CGST + SGST):</span>

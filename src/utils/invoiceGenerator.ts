@@ -98,7 +98,13 @@ export function generateInvoiceHTML(order: Order): string {
   const items = Array.isArray(order.items) && order.items.length > 0 ? order.items : [];
   const calculatedItemsTotal = items.reduce((acc, it) => acc + (Number(it.price) || 0) * (Number(it.qty) || 1), 0);
   const totalAmount = Number(order.total) || calculatedItemsTotal || 0;
-  const deliveryFee = 0;
+  const rawDelivery = order.deliveryCharge ?? order.deliveryFee;
+  const deliveryFee =
+    typeof rawDelivery === "number" && Number.isFinite(rawDelivery) && rawDelivery >= 0
+      ? rawDelivery
+      : 0;
+  const itemsSubtotal =
+    deliveryFee > 0 && totalAmount >= deliveryFee ? totalAmount - deliveryFee : totalAmount;
   const isPaid = (order.paymentMethod || "").toLowerCase().includes("online") ||
                  (order.paymentMethod || "").toLowerCase().includes("razorpay") ||
                  order.paymentStatus === "Paid Online";
@@ -255,11 +261,11 @@ export function generateInvoiceHTML(order: Order): string {
       <div style="width: 280px; font-size: 12px;">
         <div style="display: flex; justify-content: space-between; padding: 5px 0; color: #475569;">
           <span>Items Subtotal:</span>
-          <span style="font-weight: 700; color: #0f172a;">₹${totalAmount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</span>
+          <span style="font-weight: 700; color: #0f172a;">₹${itemsSubtotal.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</span>
         </div>
         <div style="display: flex; justify-content: space-between; padding: 5px 0; color: #475569;">
           <span>Delivery Charge:</span>
-          <span style="font-weight: 700; color: #059669;">FREE</span>
+          <span style="font-weight: 700; color: ${deliveryFee === 0 ? "#059669" : "#0f172a"};">${deliveryFee === 0 ? "FREE" : `₹${deliveryFee.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`}</span>
         </div>
         <div style="display: flex; justify-content: space-between; padding: 5px 0; color: #475569;">
           <span>Taxes (CGST & SGST):</span>

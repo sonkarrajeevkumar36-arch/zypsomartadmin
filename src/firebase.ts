@@ -10,6 +10,7 @@ import {
   Auth
 } from "firebase/auth";
 import { initializeFirestore, getFirestore, setLogLevel, Firestore } from "firebase/firestore";
+import { getStorage, type FirebaseStorage } from "firebase/storage";
 
 export const firebaseConfig = {
   apiKey: "AIzaSyDxztzPoCTCzckaEsvupHJOyCHEhAxr9DU",
@@ -54,3 +55,4 @@ try {
 }
 
 export const db = firestoreInstance;
+export const storage: FirebaseStorage = getStorage(app);

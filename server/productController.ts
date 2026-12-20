@@ -123,12 +123,12 @@ function saveProductsToDisk(): void {
   }
 }
 
-// Sync single product write to Firestore (background, non-blocking)
+// Sync single product write to Firestore and report whether cloud sync succeeded
 async function syncProductToFirestore(
   productId: string,
   productData: Partial<ServerProduct>,
   authToken?: string
-): Promise<void> {
+): Promise<boolean> {
   try {
     // 1. Try Firebase Admin SDK if credentials are available
     if (hasAdminServiceAccountCredentials()) {
@@ -137,7 +137,7 @@ async function syncProductToFirestore(
         try {
           const adminDb = getFirestore(app);
           await adminDb.collection("products").doc(productId).set(productData, { merge: true });
-          return;
+          return true;
         } catch {}
       }
     }
@@ -175,12 +175,17 @@ async function syncProductToFirestore(
       headers,
       body: JSON.stringify({ fields: firestoreFields })
     });
-    if (!restRes.ok && restRes.status !== 404) {
+    if (restRes.ok) {
+      return true;
+    }
+    if (restRes.status !== 404) {
       const restErr = await restRes.text().catch(() => "");
       console.warn(`[ProductController] Cloud sync response (HTTP ${restRes.status}):`, restErr.slice(0, 200));
     }
+    return false;
   } catch (err: any) {
     console.warn(`[ProductController] Firestore cloud sync notice for product ${productId}:`, err?.message || err);
+    return false;
   }
 }
 
@@ -311,6 +316,35 @@ export async function updateProductController(req: Request, res: Response): Prom
     };
 
     const body = req.body || {};
+    const hasImageField = body.image !== undefined || body.imageUrl !== undefined;
+    const isPartialImagePatch =
+      req.method === "PATCH" &&
+      hasImageField &&
+      !productsCache.has(productId) &&
+      (body.name === undefined || body.category === undefined || body.price === undefined);
+
+    if (isPartialImagePatch) {
+      const rawImage = String(body.imageUrl ?? body.image ?? "").trim();
+      const safeImage = sanitizeMediaOrActionUrl(rawImage);
+      if (rawImage && !safeImage) {
+        res.status(400).json({ success: false, error: "Invalid product image URL or format." });
+        return;
+      }
+      const patchData: Partial<ServerProduct> = {
+        image: safeImage,
+        imageUrl: safeImage,
+        updatedAt: new Date().toISOString()
+      };
+      const cloudSynced = await syncProductToFirestore(productId, patchData, req.headers.authorization);
+      res.status(200).json({
+        success: true,
+        cloudSynced,
+        message: "Product image updated successfully.",
+        product: { id: productId, ...patchData }
+      });
+      return;
+    }
+
     const name = body.name !== undefined ? String(body.name).trim() : existing.name;
     const category = body.category !== undefined ? String(body.category).trim() : existing.category;
     const price = body.price !== undefined ? Number(body.price) : existing.price;
@@ -385,13 +419,14 @@ export async function updateProductController(req: Request, res: Response): Prom
     productsCache.set(productId, updated);
     saveProductsToDisk();
 
-    // Background sync to Firestore
-    syncProductToFirestore(productId, updated, req.headers.authorization);
+    // Sync to Firestore and return accurate cloudSynced flag
+    const cloudSynced = await syncProductToFirestore(productId, updated, req.headers.authorization);
 
-    console.log(`[ProductController] Updated product "${name}" (ID: ${productId})`);
+    console.log(`[ProductController] Updated product "${name}" (ID: ${productId}, cloudSynced=${cloudSynced})`);
 
     res.status(200).json({
       success: true,
+      cloudSynced,
       message: `Product "${name}" updated successfully.`,
       product: updated
     });

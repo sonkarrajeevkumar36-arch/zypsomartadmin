@@ -8,7 +8,9 @@ import {
 } from "./orderController.js";
 import {
   getShopStatusController,
-  updateShopStatusController
+  updateShopStatusController,
+  getDeliveryChargeController,
+  updateDeliveryChargeController
 } from "./shopController.js";
 import {
   registerDeviceTokenController,
@@ -47,6 +49,18 @@ import {
   registerCustomerFcmTokenController,
   unregisterCustomerFcmTokenController
 } from "./pushNotificationController.js";
+import {
+  getRideFareController,
+  listPublicDriversController,
+  updateRideFareController,
+  createDriverController,
+  updateDriverController,
+  toggleDriverAvailabilityController,
+  deleteDriverController,
+  assignDriverToBookingController,
+  updateRideBookingStatusController,
+  deleteRideBookingController
+} from "./rideController.js";
 
 export function createApiApp(): Express {
   const app = express();
@@ -91,6 +105,9 @@ export function createApiApp(): Express {
   app.get("/api/products", listProductsController);
   app.get("/api/categories", listCategoriesController);
   app.get("/api/shop/status", getShopStatusController);
+  app.get("/api/shop/delivery-charge", getDeliveryChargeController);
+  app.get("/api/rides/fare", getRideFareController);
+  app.get("/api/rides/drivers", listPublicDriversController);
 
   // Authenticated Customer FCM Token Registration (strictly verifies Firebase ID token UID)
   app.post("/api/customer/fcm-token", registerCustomerFcmTokenController);
@@ -110,9 +127,12 @@ export function createApiApp(): Express {
   app.patch("/api/categories/:id", requireAdminAuth, updateCategoryController);
   app.delete("/api/categories/:id", requireAdminAuth, deleteCategoryController);
 
-  // Protected Admin Shop Status Mutations
+  // Protected Admin Shop Status & Delivery Charge Mutations
   app.post("/api/shop/status", requireAdminAuth, updateShopStatusController);
   app.put("/api/shop/status", requireAdminAuth, updateShopStatusController);
+  app.post("/api/shop/delivery-charge", requireAdminAuth, updateDeliveryChargeController);
+  app.put("/api/shop/delivery-charge", requireAdminAuth, updateDeliveryChargeController);
+  app.patch("/api/shop/delivery-charge", requireAdminAuth, updateDeliveryChargeController);
 
   // Protected Admin Order Status & Notes Management API
   app.post("/api/orders/:id/status", requireAdminAuth, updateOrderStatusController);
@@ -123,6 +143,20 @@ export function createApiApp(): Express {
   app.patch("/api/orders/:id/notes", requireAdminAuth, updateOrderNotesController);
   app.get("/api/orders/:id", requireAdminAuth, getOrderController);
   app.get("/api/orders", requireAdminAuth, listOrdersController);
+
+  // Protected Admin Bike & Toto Ride Booking Management API
+  app.post("/api/rides/fare", requireAdminAuth, updateRideFareController);
+  app.put("/api/rides/fare", requireAdminAuth, updateRideFareController);
+  app.patch("/api/rides/fare", requireAdminAuth, updateRideFareController);
+  app.post("/api/rides/drivers", requireAdminAuth, createDriverController);
+  app.put("/api/rides/drivers/:id", requireAdminAuth, updateDriverController);
+  app.patch("/api/rides/drivers/:id", requireAdminAuth, updateDriverController);
+  app.patch("/api/rides/drivers/:id/availability", requireAdminAuth, toggleDriverAvailabilityController);
+  app.delete("/api/rides/drivers/:id", requireAdminAuth, deleteDriverController);
+  app.post("/api/rides/bookings/:id/assign", requireAdminAuth, assignDriverToBookingController);
+  app.post("/api/rides/bookings/:id/status", requireAdminAuth, updateRideBookingStatusController);
+  app.patch("/api/rides/bookings/:id/status", requireAdminAuth, updateRideBookingStatusController);
+  app.delete("/api/rides/bookings/:id", requireAdminAuth, deleteRideBookingController);
 
   // Protected FCM Admin Alarm Endpoints
   app.post("/api/admin/fcm-token", requireAdminAuth, registerDeviceTokenController);

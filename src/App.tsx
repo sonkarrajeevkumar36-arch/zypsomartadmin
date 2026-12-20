@@ -71,12 +71,36 @@ import {
   Eye,
   EyeOff,
   BarChart3,
-  Send
+  Send,
+  Bike,
+  Camera,
+  ImagePlus,
+  Loader2,
+  Upload
 } from "lucide-react";
+import {
+  compressProductImage,
+  formatBytesCompact,
+  uploadProductImageForUserApp
+} from "./utils/imageUpload";
 import { motion, AnimatePresence } from "motion/react";
 import appLogo from "./assets/images/logo.png";
 import { auth, db } from "./firebase";
-import { Order, Product, Category } from "./types";
+import {
+  Order,
+  Product,
+  Category,
+  Driver,
+  RideBooking,
+  RideBookingStatus,
+  RideFareSettings,
+  VehicleType
+} from "./types";
+import {
+  DEFAULT_RIDE_PER_KM_CHARGE,
+  calculateRideFare,
+  normalizeRideStatus
+} from "../shared/rideValidation";
 const InvoiceModal = lazy(() =>
   import("./components/InvoiceModal").then((m) => ({ default: m.InvoiceModal }))
 );
@@ -85,6 +109,9 @@ const AnalyticsView = lazy(() =>
 );
 const PushNotificationsView = lazy(() =>
   import("./components/PushNotificationsView").then((m) => ({ default: m.PushNotificationsView }))
+);
+const RideManagementView = lazy(() =>
+  import("./components/RideManagementView").then((m) => ({ default: m.RideManagementView }))
 );
 import { alarmAudio } from "./utils/alarmAudio";
 import {
@@ -498,9 +525,27 @@ function AdminDashboard() {
   });
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<
-    "orders" | "products" | "offers" | "analytics" | "notifications"
+    "orders" | "products" | "offers" | "rides" | "analytics" | "notifications"
   >("orders");
   const [user, setUser] = useState<User | null>(null);
+
+  // Bike & Toto Ride Booking real-time Firestore state (actual data only, no dummy records)
+  const [drivers, setDrivers] = useState<Driver[]>([]);
+  const [rideBookings, setRideBookings] = useState<RideBooking[]>([]);
+  const [rideFareSettings, setRideFareSettings] = useState<RideFareSettings>({
+    defaultPerKmCharge: DEFAULT_RIDE_PER_KM_CHARGE,
+    bikePerKmCharge: DEFAULT_RIDE_PER_KM_CHARGE,
+    totoPerKmCharge: DEFAULT_RIDE_PER_KM_CHARGE,
+    minimumFare: 0
+  });
+  const [isLoadingRides, setIsLoadingRides] = useState<boolean>(false);
+  const [rideSyncError, setRideSyncError] = useState<string | null>(null);
+  const [ridesSyncKey, setRidesSyncKey] = useState<number>(0);
+
+  const pendingRidesCount = useMemo(
+    () => rideBookings.filter((b) => normalizeRideStatus(b.status) === "pending").length,
+    [rideBookings]
+  );
 
   // Scalable pagination limit for real-time orders (defaults to 100 recent orders)
   const [orderLimit, setOrderLimit] = useState<number>(100);
@@ -621,7 +666,7 @@ function AdminDashboard() {
     }
   });
 
-  // Shop Open / Closed states (Central status persisted via API & localStorage)
+  // Shop Open / Closed & Delivery Charge states (Central status persisted via API, Firestore & localStorage)
   const [isShopOpen, setIsShopOpen] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem("zypsomart_shop_is_open");
@@ -630,6 +675,32 @@ function AdminDashboard() {
     return true;
   });
   const [isUpdatingShopStatus, setIsUpdatingShopStatus] = useState<boolean>(false);
+
+  const [deliveryCharge, setDeliveryCharge] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem("zypsomart_delivery_charge");
+      if (saved !== null) {
+        const parsed = Number(saved);
+        if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+      }
+    } catch {}
+    return 25;
+  });
+  const [freeDeliveryAbove, setFreeDeliveryAbove] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem("zypsomart_free_delivery_above");
+      if (saved !== null) {
+        const parsed = Number(saved);
+        if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+      }
+    } catch {}
+    return 199;
+  });
+  const [showDeliveryChargeModal, setShowDeliveryChargeModal] = useState<boolean>(false);
+  const [deliveryChargeInput, setDeliveryChargeInput] = useState<string>("25");
+  const [freeDeliveryAboveInput, setFreeDeliveryAboveInput] = useState<string>("199");
+  const [freeDeliveryEnabled, setFreeDeliveryEnabled] = useState<boolean>(true);
+  const [isUpdatingDeliveryCharge, setIsUpdatingDeliveryCharge] = useState<boolean>(false);
 
   // Order Deletion states (Feature 1: Delete test/fake orders permanently)
   const [orderToDelete, setOrderToDelete] = useState<Order | null>(null);
@@ -697,6 +768,17 @@ function AdminDashboard() {
   });
   const [isSavingProduct, setIsSavingProduct] = useState(false);
   const [productCategoryFilter, setProductCategoryFilter] = useState<string>("all");
+  const [isProcessingProductImage, setIsProcessingProductImage] = useState(false);
+  const [uploadedImageMeta, setUploadedImageMeta] = useState<{
+    sizeBytes: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [isDraggingProductImage, setIsDraggingProductImage] = useState(false);
+  const [uploadingProductId, setUploadingProductId] = useState<string | null>(null);
+  const modalImageInputRef = useRef<HTMLInputElement | null>(null);
+  const cardImageInputRef = useRef<HTMLInputElement | null>(null);
+  const cardImageTargetRef = useRef<Product | null>(null);
 
   // Offer modal states & management
   const [showOfferModal, setShowOfferModal] = useState(false);
@@ -1885,12 +1967,12 @@ function AdminDashboard() {
 
     if (
       tabParam &&
-      ["orders", "products", "offers", "analytics", "notifications", "settings"].includes(tabParam)
+      ["orders", "products", "offers", "rides", "analytics", "notifications", "settings"].includes(tabParam)
     ) {
       setActiveTab(
         tabParam === "settings"
           ? "orders"
-          : (tabParam as "orders" | "products" | "offers" | "analytics" | "notifications")
+          : (tabParam as "orders" | "products" | "offers" | "rides" | "analytics" | "notifications")
       );
     }
 
@@ -1908,7 +1990,7 @@ function AdminDashboard() {
     }
   }, [user, isPinVerified]);
 
-  // Optimized Shop Status sync: cached in localStorage & disk, synced on mount + throttled focus
+  // Optimized Shop Status & Delivery Charge sync: cached in localStorage & disk, synced on mount + throttled focus
   useEffect(() => {
     let isMounted = true;
     let lastShopSyncAt = 0;
@@ -1924,6 +2006,14 @@ function AdminDashboard() {
           if (typeof data.isOpen === "boolean") {
             setIsShopOpen(data.isOpen);
             localStorage.setItem("zypsomart_shop_is_open", data.isOpen ? "true" : "false");
+          }
+          if (typeof data.deliveryCharge === "number" && Number.isFinite(data.deliveryCharge) && data.deliveryCharge >= 0) {
+            setDeliveryCharge(data.deliveryCharge);
+            localStorage.setItem("zypsomart_delivery_charge", String(data.deliveryCharge));
+          }
+          if (typeof data.freeDeliveryAbove === "number" && Number.isFinite(data.freeDeliveryAbove) && data.freeDeliveryAbove >= 0) {
+            setFreeDeliveryAbove(data.freeDeliveryAbove);
+            localStorage.setItem("zypsomart_free_delivery_above", String(data.freeDeliveryAbove));
           }
         }
       } catch {}
@@ -1947,6 +2037,547 @@ function AdminDashboard() {
       document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, []);
+
+  // Real-time Firestore sync for central shop settings (deliveryCharge, freeDeliveryAbove, isOpen)
+  useEffect(() => {
+    if (!user || !isPinVerified) return;
+    const shopDocRef = doc(db, "shopSettings", "store");
+    const unsubscribe = onSnapshot(
+      shopDocRef,
+      (snap) => {
+        if (!snap.exists()) return;
+        const data = snap.data() || {};
+        if (typeof data.isOpen === "boolean") {
+          setIsShopOpen(data.isOpen);
+          try {
+            localStorage.setItem("zypsomart_shop_is_open", data.isOpen ? "true" : "false");
+          } catch {}
+        }
+        if (typeof data.deliveryCharge === "number" && Number.isFinite(data.deliveryCharge) && data.deliveryCharge >= 0) {
+          setDeliveryCharge(data.deliveryCharge);
+          try {
+            localStorage.setItem("zypsomart_delivery_charge", String(data.deliveryCharge));
+          } catch {}
+        }
+        if (typeof data.freeDeliveryAbove === "number" && Number.isFinite(data.freeDeliveryAbove) && data.freeDeliveryAbove >= 0) {
+          setFreeDeliveryAbove(data.freeDeliveryAbove);
+          try {
+            localStorage.setItem("zypsomart_free_delivery_above", String(data.freeDeliveryAbove));
+          } catch {}
+        }
+      },
+      () => {
+        // Ignore transient permission errors; backend API cache handles fallback
+      }
+    );
+    return () => unsubscribe();
+  }, [user, isPinVerified]);
+
+  const openDeliveryChargeModal = () => {
+    setDeliveryChargeInput(String(deliveryCharge));
+    const hasThreshold = freeDeliveryAbove > 0;
+    setFreeDeliveryEnabled(hasThreshold);
+    setFreeDeliveryAboveInput(String(hasThreshold ? freeDeliveryAbove : 199));
+    setShowDeliveryChargeModal(true);
+  };
+
+  // Handler: Update Delivery Charge & Free Delivery Threshold
+  const handleSaveDeliveryCharge = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const rawCharge = deliveryChargeInput.trim();
+    const parsedCharge = rawCharge === "" ? NaN : Number(rawCharge);
+    if (!Number.isFinite(parsedCharge) || parsedCharge < 0 || parsedCharge > 5000) {
+      showNotification("error", "Please enter a valid delivery charge between ₹0 and ₹5,000.");
+      return;
+    }
+
+    let nextFreeAbove = 0;
+    if (freeDeliveryEnabled) {
+      const rawFree = freeDeliveryAboveInput.trim();
+      const parsedFree = rawFree === "" ? NaN : Number(rawFree);
+      if (!Number.isFinite(parsedFree) || parsedFree <= 0 || parsedFree > 100000) {
+        showNotification("error", "Please enter a valid free-delivery minimum order amount (₹1 to ₹1,00,000), or turn off the threshold.");
+        return;
+      }
+      nextFreeAbove = Math.round(parsedFree * 100) / 100;
+    }
+
+    const nextCharge = Math.round(parsedCharge * 100) / 100;
+    setIsUpdatingDeliveryCharge(true);
+
+    try {
+      let apiSucceeded = false;
+      let apiRejected = false;
+      let apiErrorMessage = "";
+      try {
+        const res = await adminFetch("/api/shop/delivery-charge", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            deliveryCharge: nextCharge,
+            freeDeliveryAbove: nextFreeAbove
+          })
+        });
+        if (res.ok) {
+          apiSucceeded = true;
+        } else {
+          const errData = await res.json().catch(() => null);
+          apiErrorMessage = errData?.error || `Server returned ${res.status}`;
+          if (res.status >= 400 && res.status < 500) {
+            apiRejected = true;
+          }
+        }
+      } catch (apiErr: any) {
+        apiErrorMessage = apiErr?.message || "Network error";
+      }
+
+      if (apiRejected) {
+        throw new Error(apiErrorMessage || "Delivery charge update was rejected.");
+      }
+
+      let firestoreSucceeded = false;
+      try {
+        const shopDocRef = doc(db, "shopSettings", "store");
+        await setDoc(
+          shopDocRef,
+          {
+            deliveryCharge: nextCharge,
+            freeDeliveryAbove: nextFreeAbove,
+            updatedAt: new Date().toISOString(),
+            updatedBy: user?.email || "admin@zypsomart.com"
+          },
+          { merge: true }
+        );
+        firestoreSucceeded = true;
+      } catch {}
+
+      if (!apiSucceeded && !firestoreSucceeded) {
+        throw new Error(apiErrorMessage || "Unable to save delivery charge.");
+      }
+
+      setDeliveryCharge(nextCharge);
+      setFreeDeliveryAbove(nextFreeAbove);
+      try {
+        localStorage.setItem("zypsomart_delivery_charge", String(nextCharge));
+        localStorage.setItem("zypsomart_free_delivery_above", String(nextFreeAbove));
+      } catch {}
+
+      setShowDeliveryChargeModal(false);
+      showNotification(
+        "success",
+        nextCharge === 0
+          ? "Delivery charge set to FREE (₹0) for all orders."
+          : nextFreeAbove > 0
+          ? `Delivery charge updated to ₹${nextCharge} (Free above ₹${nextFreeAbove}).`
+          : `Delivery charge updated to ₹${nextCharge} on all orders.`
+      );
+    } catch (err: any) {
+      console.error("[Delivery Charge] Error updating delivery charge:", err);
+      showNotification("error", "Failed to update delivery charge: " + (err?.message || String(err)));
+    } finally {
+      setIsUpdatingDeliveryCharge(false);
+    }
+  };
+
+  // Real-time Firestore synchronization for Bike & Toto drivers, bookings, and fare settings
+  useEffect(() => {
+    if (!user || !isPinVerified) return;
+
+    setIsLoadingRides(true);
+    setRideSyncError(null);
+    let driversLoaded = false;
+    let bookingsLoaded = false;
+    let unsubFallbackBookings: (() => void) | null = null;
+
+    const markLoaded = () => {
+      if (driversLoaded && bookingsLoaded) {
+        setIsLoadingRides(false);
+      }
+    };
+
+    const handleRideFirestoreError = (context: string, err: any) => {
+      const code = String(err?.code || "");
+      console.warn(`[RideSync] ${context}:`, err?.message || err);
+      if (code === "permission-denied") {
+        setRideSyncError(
+          "Firebase rejected read access for Bike & Toto collections. Please publish the updated firestore.rules in your Firebase Console (project zypso-mart-cd989) to enable real-time sync."
+        );
+      } else {
+        setRideSyncError(`Unable to sync ${context}: ${err?.message || "Connection error"}`);
+      }
+    };
+
+    const unsubFare = onSnapshot(
+      doc(db, "rideSettings", "fare"),
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data() || {};
+          const defRate =
+            typeof data.defaultPerKmCharge === "number" && Number.isFinite(data.defaultPerKmCharge)
+              ? data.defaultPerKmCharge
+              : DEFAULT_RIDE_PER_KM_CHARGE;
+          setRideFareSettings({
+            defaultPerKmCharge: defRate,
+            bikePerKmCharge:
+              typeof data.bikePerKmCharge === "number" && Number.isFinite(data.bikePerKmCharge)
+                ? data.bikePerKmCharge
+                : defRate,
+            totoPerKmCharge:
+              typeof data.totoPerKmCharge === "number" && Number.isFinite(data.totoPerKmCharge)
+                ? data.totoPerKmCharge
+                : defRate,
+            minimumFare:
+              typeof data.minimumFare === "number" && Number.isFinite(data.minimumFare)
+                ? data.minimumFare
+                : 0,
+            updatedAt: data.updatedAt,
+            updatedBy: data.updatedBy
+          });
+        }
+      },
+      (err) => {
+        handleRideFirestoreError("ride fare settings", err);
+      }
+    );
+
+    const driversQuery = query(collection(db, "drivers"), limit(200));
+    const unsubDrivers = onSnapshot(
+      driversQuery,
+      (snap) => {
+        const list: Driver[] = snap.docs
+          .map((d) => {
+            const data = d.data() || {};
+            return {
+              id: d.id,
+              name: String(data.name || ""),
+              mobile: String(data.mobile || ""),
+              vehicleType: data.vehicleType === "Toto" ? "Toto" : "Bike",
+              vehicleNumber: String(data.vehicleNumber || ""),
+              perKmCharge:
+                typeof data.perKmCharge === "number" && Number.isFinite(data.perKmCharge)
+                  ? data.perKmCharge
+                  : DEFAULT_RIDE_PER_KM_CHARGE,
+              isAvailable: data.isAvailable !== false,
+              createdAt: data.createdAt,
+              updatedAt: data.updatedAt,
+              updatedBy: data.updatedBy
+            } as Driver;
+          })
+          .sort((a, b) => a.name.localeCompare(b.name));
+        setDrivers(list);
+        driversLoaded = true;
+        markLoaded();
+      },
+      (err) => {
+        driversLoaded = true;
+        markLoaded();
+        handleRideFirestoreError("drivers", err);
+      }
+    );
+
+    const mapBookingDocs = (docs: any[]): RideBooking[] =>
+      docs
+        .map((d) => {
+          const data = d.data() || {};
+          return {
+            id: d.id,
+            userId: data.userId,
+            uid: data.uid,
+            customerName: String(data.customerName || "Customer"),
+            customerPhone: String(data.customerPhone || ""),
+            pickupLocation: String(data.pickupLocation || ""),
+            dropLocation: String(data.dropLocation || ""),
+            vehicleType: data.vehicleType === "Toto" ? "Toto" : "Bike",
+            distanceKm: typeof data.distanceKm === "number" ? data.distanceKm : undefined,
+            perKmCharge:
+              typeof data.perKmCharge === "number" && Number.isFinite(data.perKmCharge)
+                ? data.perKmCharge
+                : DEFAULT_RIDE_PER_KM_CHARGE,
+            estimatedFare: typeof data.estimatedFare === "number" ? data.estimatedFare : undefined,
+            finalFare: typeof data.finalFare === "number" ? data.finalFare : undefined,
+            status: normalizeRideStatus(data.status),
+            driverId: data.driverId || null,
+            driverName: data.driverName || null,
+            driverMobile: data.driverMobile || null,
+            driverVehicleType:
+              data.driverVehicleType === "Toto"
+                ? "Toto"
+                : data.driverVehicleType === "Bike"
+                ? "Bike"
+                : null,
+            driverVehicleNumber: data.driverVehicleNumber || null,
+            notes: data.notes,
+            rejectionReason: data.rejectionReason,
+            paymentMethod: data.paymentMethod,
+            paymentStatus: data.paymentStatus,
+            createdAt: data.createdAt,
+            updatedAt: data.updatedAt,
+            acceptedAt: data.acceptedAt,
+            driverOnTheWayAt: data.driverOnTheWayAt,
+            rideStartedAt: data.rideStartedAt,
+            completedAt: data.completedAt,
+            rejectedAt: data.rejectedAt,
+            updatedBy: data.updatedBy
+          } as RideBooking;
+        })
+        .sort((a, b) => getTimestampMs(b.createdAt) - getTimestampMs(a.createdAt));
+
+    const bookingsOrderedQuery = query(
+      collection(db, "rideBookings"),
+      orderBy("createdAt", "desc"),
+      limit(150)
+    );
+    const unsubBookings = onSnapshot(
+      bookingsOrderedQuery,
+      (snap) => {
+        setRideBookings(mapBookingDocs(snap.docs));
+        bookingsLoaded = true;
+        markLoaded();
+      },
+      (err) => {
+        if (err?.code === "failed-precondition") {
+          const fallbackQuery = query(collection(db, "rideBookings"), limit(150));
+          unsubFallbackBookings = onSnapshot(
+            fallbackQuery,
+            (snap) => {
+              setRideBookings(mapBookingDocs(snap.docs));
+              bookingsLoaded = true;
+              markLoaded();
+            },
+            (fallbackErr) => {
+              bookingsLoaded = true;
+              markLoaded();
+              handleRideFirestoreError("ride bookings", fallbackErr);
+            }
+          );
+          return;
+        }
+        bookingsLoaded = true;
+        markLoaded();
+        handleRideFirestoreError("ride bookings", err);
+      }
+    );
+
+    const safetyTimer = setTimeout(() => setIsLoadingRides(false), 4000);
+
+    return () => {
+      clearTimeout(safetyTimer);
+      unsubFare();
+      unsubDrivers();
+      unsubBookings();
+      if (unsubFallbackBookings) unsubFallbackBookings();
+    };
+  }, [user, isPinVerified, ridesSyncKey]);
+
+  const handleRefreshRides = () => {
+    setRidesSyncKey((prev) => prev + 1);
+  };
+
+  // Admin-protected Ride Management mutation helpers (API auth check + guaranteed real Firestore sync)
+  const handleCreateDriver = async (payload: {
+    name: string;
+    mobile: string;
+    vehicleType: VehicleType;
+    vehicleNumber: string;
+    perKmCharge: number;
+    isAvailable: boolean;
+  }) => {
+    const res = await adminFetch("/api/rides/drivers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      const msg = data?.error || `Failed to add driver (${res.status}).`;
+      showNotification("error", msg);
+      throw new Error(msg);
+    }
+    const driverDoc = data.driver;
+    if (!data.cloudSynced && driverDoc?.id) {
+      await setDoc(doc(db, "drivers", driverDoc.id), driverDoc);
+    }
+    showNotification("success", `Driver ${payload.name} added & synced to Customer App.`);
+  };
+
+  const handleUpdateDriver = async (
+    driverId: string,
+    payload: {
+      name: string;
+      mobile: string;
+      vehicleType: VehicleType;
+      vehicleNumber: string;
+      perKmCharge: number;
+      isAvailable: boolean;
+    }
+  ) => {
+    const res = await adminFetch(`/api/rides/drivers/${encodeURIComponent(driverId)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      const msg = data?.error || `Failed to update driver (${res.status}).`;
+      showNotification("error", msg);
+      throw new Error(msg);
+    }
+    if (!data.cloudSynced) {
+      await setDoc(doc(db, "drivers", driverId), data.driver, { merge: true });
+    }
+    showNotification("success", `Driver ${payload.name} updated & synced.`);
+  };
+
+  const handleToggleDriverAvailability = async (driver: Driver) => {
+    const nextAvail = !driver.isAvailable;
+    const res = await adminFetch(
+      `/api/rides/drivers/${encodeURIComponent(driver.id)}/availability`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ isAvailable: nextAvail })
+      }
+    );
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      showNotification("error", data?.error || "Failed to update driver availability.");
+      return;
+    }
+    if (!data.cloudSynced) {
+      await updateDoc(doc(db, "drivers", driver.id), {
+        isAvailable: nextAvail,
+        updatedAt: data.updatedAt || new Date().toISOString(),
+        updatedBy: user?.email || "admin@zypsomart.com"
+      });
+    }
+    showNotification(
+      "success",
+      `${driver.name} marked as ${nextAvail ? "Available" : "Offline"}.`
+    );
+  };
+
+  const handleDeleteDriver = async (driverId: string) => {
+    const res = await adminFetch(`/api/rides/drivers/${encodeURIComponent(driverId)}`, {
+      method: "DELETE"
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      showNotification("error", data?.error || "Failed to delete driver.");
+      return;
+    }
+    if (!data.cloudSynced) {
+      await deleteDoc(doc(db, "drivers", driverId));
+    }
+    showNotification("success", "Driver removed from Firebase.");
+  };
+
+  const handleSaveRideFare = async (payload: {
+    defaultPerKmCharge: number;
+    bikePerKmCharge: number;
+    totoPerKmCharge: number;
+    minimumFare: number;
+  }) => {
+    const res = await adminFetch("/api/rides/fare", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      const msg = data?.error || `Failed to save ride fare (${res.status}).`;
+      showNotification("error", msg);
+      throw new Error(msg);
+    }
+    if (!data.cloudSynced) {
+      await setDoc(doc(db, "rideSettings", "fare"), data.fare, { merge: true });
+    }
+    setRideFareSettings(data.fare);
+    showNotification(
+      "success",
+      `Ride fare updated to ₹${payload.defaultPerKmCharge}/km & synced to Customer App.`
+    );
+  };
+
+  const handleAssignDriverToBooking = async (booking: RideBooking, driver: Driver) => {
+    const res = await adminFetch(
+      `/api/rides/bookings/${encodeURIComponent(booking.id)}/assign`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ driverId: driver.id })
+      }
+    );
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      showNotification("error", data?.error || "Failed to assign driver.");
+      return;
+    }
+    if (!data.cloudSynced) {
+      const now = new Date().toISOString();
+      const patch: Record<string, any> = {
+        driverId: driver.id,
+        driverName: driver.name,
+        driverMobile: driver.mobile,
+        driverVehicleType: driver.vehicleType,
+        driverVehicleNumber: driver.vehicleNumber,
+        perKmCharge: driver.perKmCharge,
+        updatedAt: now,
+        updatedBy: user?.email || "admin@zypsomart.com"
+      };
+      if (typeof booking.distanceKm === "number" && booking.distanceKm > 0) {
+        patch.estimatedFare = calculateRideFare(
+          booking.distanceKm,
+          driver.perKmCharge,
+          rideFareSettings.minimumFare
+        );
+      }
+      if (normalizeRideStatus(booking.status) === "pending") {
+        patch.status = "accepted";
+        patch.acceptedAt = now;
+      }
+      await updateDoc(doc(db, "rideBookings", booking.id), patch);
+    }
+    showNotification("success", `Assigned ${driver.name} (${driver.vehicleType}) to ride.`);
+  };
+
+  const handleUpdateRideBookingStatus = async (
+    bookingId: string,
+    status: RideBookingStatus,
+    options?: { rejectionReason?: string }
+  ) => {
+    const res = await adminFetch(
+      `/api/rides/bookings/${encodeURIComponent(bookingId)}/status`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status, rejectionReason: options?.rejectionReason })
+      }
+    );
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      showNotification("error", data?.error || "Failed to update booking status.");
+      return;
+    }
+    if (!data.cloudSynced && data.updates) {
+      await updateDoc(doc(db, "rideBookings", bookingId), data.updates);
+    }
+    showNotification("success", `Ride status updated to ${status.replace(/_/g, " ")}.`);
+  };
+
+  const handleDeleteRideBooking = async (bookingId: string) => {
+    const res = await adminFetch(`/api/rides/bookings/${encodeURIComponent(bookingId)}`, {
+      method: "DELETE"
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      showNotification("error", data?.error || "Failed to delete ride booking.");
+      return;
+    }
+    if (!data.cloudSynced) {
+      await deleteDoc(doc(db, "rideBookings", bookingId));
+    }
+    showNotification("success", "Ride booking deleted.");
+  };
 
   // Handler: Toggle Shop Open / Closed Status
   const handleUpdateShopStatus = async (nextIsOpen: boolean) => {
@@ -2386,6 +3017,8 @@ function AdminDashboard() {
   // Open Add Product Modal with clean initial state
   const openAddProductModal = () => {
     setEditingProduct(null);
+    setUploadedImageMeta(null);
+    setIsDraggingProductImage(false);
     const defaultCat = categories.length > 0 ? categories[0].name : "fruits";
     setProductForm({
       name: "",
@@ -2411,6 +3044,8 @@ function AdminDashboard() {
   const openEditProductModal = (product: Product) => {
     if (!product) return;
     setEditingProduct(product);
+    setUploadedImageMeta(null);
+    setIsDraggingProductImage(false);
 
     const rawCat = (product.category || "").trim();
     const matched = categories.find(
@@ -2436,6 +3071,131 @@ function AdminDashboard() {
       offerEnabled: product.offerEnabled !== false
     });
     setShowProductModal(true);
+  };
+
+  // Compress and preview an image selected inside the Add/Edit Product modal
+  const handleModalProductImageSelect = async (file: File | null | undefined) => {
+    if (!file) return;
+    setIsProcessingProductImage(true);
+    try {
+      const compressed = await compressProductImage(file);
+      setProductForm((prev) => ({ ...prev, image: compressed.dataUrl }));
+      setUploadedImageMeta({
+        sizeBytes: compressed.sizeBytes,
+        width: compressed.width,
+        height: compressed.height
+      });
+      showNotification(
+        "success",
+        `Image ready (${formatBytesCompact(compressed.sizeBytes)}). Click Save Product to publish.`
+      );
+    } catch (err: any) {
+      showNotification("error", err?.message || "Failed to process selected image.");
+    } finally {
+      setIsProcessingProductImage(false);
+      if (modalImageInputRef.current) {
+        modalImageInputRef.current.value = "";
+      }
+    }
+  };
+
+  // One-click upload/change product image directly from any card on the Products page
+  const handleQuickCardImageUpload = async (
+    product: Product | null,
+    file: File | null | undefined
+  ) => {
+    if (!product || !file) return;
+    setUploadingProductId(product.id);
+    try {
+      const compressed = await compressProductImage(file);
+      const uploaded = await uploadProductImageForUserApp({
+        productId: product.id,
+        imageInput: compressed.blob
+      });
+      const finalImageUrl = uploaded.url;
+      const updatedAt = new Date().toISOString();
+
+      let apiRejected = false;
+      let apiErrorMessage = "";
+      let serverSuccess = false;
+      let firestoreSuccess = false;
+
+      // 1. Write directly to Firestore FIRST so the User App immediately sees the new image
+      try {
+        await setDoc(
+          doc(db, "products", product.id),
+          {
+            image: finalImageUrl,
+            imageUrl: finalImageUrl,
+            updatedAt
+          },
+          { merge: true }
+        );
+        firestoreSuccess = true;
+      } catch (fsErr: any) {
+        console.warn("[QuickImageUpload] Direct Firestore write notice:", fsErr?.message || fsErr);
+      }
+
+      // 2. Sync to Backend API with full product fields (prevents 400 if cache is cold)
+      try {
+        const res = await adminFetch(`/api/products/${encodeURIComponent(product.id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: product.name,
+            category: product.category,
+            price: product.price,
+            unit: product.unit || "piece",
+            isAvailable: product.isAvailable !== false,
+            image: finalImageUrl,
+            imageUrl: finalImageUrl,
+            updatedAt
+          })
+        });
+        if (res.ok) {
+          serverSuccess = true;
+        } else {
+          const errJson = await res.json().catch(() => null);
+          apiErrorMessage = errJson?.error || `Server returned ${res.status}`;
+          if (!firestoreSuccess && (res.status === 401 || res.status === 403 || res.status === 400)) {
+            apiRejected = true;
+          }
+        }
+      } catch (srvErr: any) {
+        apiErrorMessage = srvErr?.message || "Network error";
+      }
+
+      if (apiRejected || (!serverSuccess && !firestoreSuccess)) {
+        throw new Error(apiErrorMessage || "Failed to save image to Firestore.");
+      }
+
+      setProducts((prev) => {
+        const next = prev.map((p) =>
+          p.id === product.id
+            ? { ...p, image: finalImageUrl, imageUrl: finalImageUrl }
+            : p
+        );
+        try {
+          localStorage.setItem("zypsomart_cached_products_v2", JSON.stringify(next));
+        } catch {}
+        return next;
+      });
+
+      showNotification(
+        "success",
+        uploaded.source === "firebase-storage"
+          ? `Image uploaded & synced to User App for "${product.name}"!`
+          : `Image saved for "${product.name}" (${formatBytesCompact(compressed.sizeBytes)}). ${uploaded.warning || ""}`
+      );
+    } catch (err: any) {
+      showNotification("error", err?.message || "Failed to upload product image.");
+    } finally {
+      setUploadingProductId(null);
+      cardImageTargetRef.current = null;
+      if (cardImageInputRef.current) {
+        cardImageInputRef.current.value = "";
+      }
+    }
   };
 
   // Product Add / Edit save handler: sets Firestore directly with dual-channel resilience (Client SDK + Server API sync)
@@ -2541,6 +3301,19 @@ function AdminDashboard() {
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString()
         } as unknown as Product;
+      }
+
+      // If admin uploaded a photo from device, upload to Firebase Storage so User App gets a real public HTTPS URL
+      if (image && image.startsWith("data:image/")) {
+        const uploaded = await uploadProductImageForUserApp({
+          productId: finalProductId,
+          imageInput: image
+        });
+        savedProduct = {
+          ...savedProduct,
+          image: uploaded.url,
+          imageUrl: uploaded.url
+        } as Product;
       }
 
       // Step 1: Direct Firestore SDK write (with catch so security rules or network quirks do not abort flow)
@@ -2952,7 +3725,8 @@ function AdminDashboard() {
     }
 
     const subtotal = items.reduce((acc, it) => acc + it.price * it.qty, 0);
-    const deliveryFee = subtotal >= 199 ? 0 : 25;
+    const deliveryFee =
+      subtotal <= 0 ? 0 : freeDeliveryAbove > 0 && subtotal >= freeDeliveryAbove ? 0 : deliveryCharge;
     const finalTotal = subtotal + deliveryFee;
 
     setIsPlacingCustomerOrder(true);
@@ -2964,6 +3738,7 @@ function AdminDashboard() {
         customerPhone: customerCheckoutForm.phone.trim() || "9876543210",
         customerAddress: customerCheckoutForm.address.trim() || "Delivery Address",
         items,
+        deliveryCharge: deliveryFee,
         total: finalTotal,
         status: "pending",
         orderStatus: "pending",
@@ -3593,6 +4368,38 @@ function AdminDashboard() {
           </button>
 
           <button
+            onClick={() => setActiveTab("rides")}
+            className={`w-full flex items-center justify-between px-4 py-3 rounded-xl font-semibold transition-all cursor-pointer ${
+              activeTab === "rides"
+                ? "bg-emerald-600 text-white shadow-md shadow-emerald-600/20"
+                : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+            }`}
+          >
+            <div className="flex items-center gap-3">
+              <Bike size={19} />
+              <span>Bike & Toto Rides</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {pendingRidesCount > 0 && (
+                <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-amber-500 text-white animate-pulse">
+                  {pendingRidesCount} NEW
+                </span>
+              )}
+              {drivers.length > 0 && (
+                <span
+                  className={`text-xs font-bold px-2 py-0.5 rounded-full ${
+                    activeTab === "rides"
+                      ? "bg-white/25 text-white"
+                      : "bg-slate-100 text-slate-600"
+                  }`}
+                >
+                  {drivers.length}
+                </span>
+              )}
+            </div>
+          </button>
+
+          <button
             onClick={() => setActiveTab("analytics")}
             className={`w-full flex items-center justify-between px-4 py-3 rounded-xl font-semibold transition-all cursor-pointer ${
               activeTab === "analytics"
@@ -3618,6 +4425,19 @@ function AdminDashboard() {
               <Send size={19} />
               <span>Push Notifications</span>
             </div>
+          </button>
+
+          <button
+            onClick={openDeliveryChargeModal}
+            className="w-full flex items-center justify-between px-4 py-3 rounded-xl font-semibold transition-all cursor-pointer text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+          >
+            <div className="flex items-center gap-3">
+              <Truck size={19} className="text-emerald-600" />
+              <span>Delivery Charge</span>
+            </div>
+            <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 uppercase tracking-wider">
+              {deliveryCharge === 0 ? "FREE" : `₹${deliveryCharge}`}
+            </span>
           </button>
 
           <button
@@ -3782,6 +4602,8 @@ function AdminDashboard() {
                       ? "Orders"
                       : activeTab === "offers"
                       ? "Offers & Deals"
+                      : activeTab === "rides"
+                      ? "Bike & Toto Booking Management"
                       : activeTab === "analytics"
                       ? "Analytics"
                       : activeTab === "notifications"
@@ -3793,6 +4615,8 @@ function AdminDashboard() {
                       ? "Real-time order manager & updates"
                       : activeTab === "offers"
                       ? "Special discounts, promotional prices & flash deals"
+                      : activeTab === "rides"
+                      ? "Drivers, vehicle numbers, per-km fares & live ride bookings"
                       : activeTab === "analytics"
                       ? "Daily revenue, top-selling products & order volume trends"
                       : activeTab === "notifications"
@@ -3804,6 +4628,18 @@ function AdminDashboard() {
 
               {/* Header Controls */}
               <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                <button
+                  onClick={openDeliveryChargeModal}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold transition-all cursor-pointer shrink-0 active:scale-95"
+                  title="Change Delivery Charge"
+                >
+                  <Truck size={15} className="text-emerald-600 shrink-0" />
+                  <span className="hidden sm:inline">Delivery Charge:</span>
+                  <span className="sm:hidden">Delivery:</span>
+                  <span className="font-black text-emerald-700">
+                    {deliveryCharge === 0 ? "FREE" : `₹${deliveryCharge}`}
+                  </span>
+                </button>
 
                 <button
                   onClick={() => setShowAlarmSettingsModal(true)}
@@ -3850,6 +4686,8 @@ function AdminDashboard() {
                       ? "Search orders..."
                       : activeTab === "offers"
                       ? "Search offers or category..."
+                      : activeTab === "rides"
+                      ? "Search bookings or drivers..."
                       : activeTab === "analytics"
                       ? "Filter top-selling products..."
                       : activeTab === "notifications"
@@ -3876,13 +4714,17 @@ function AdminDashboard() {
                 onClick={() =>
                   activeTab === "orders" || activeTab === "analytics"
                     ? startOrdersSync()
+                    : activeTab === "rides"
+                    ? handleRefreshRides()
                     : fetchProducts(true)
                 }
-                disabled={isLoadingProducts}
+                disabled={isLoadingProducts || (activeTab === "rides" && isLoadingRides)}
                 className="p-2 sm:p-2.5 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors shrink-0 cursor-pointer disabled:opacity-50"
                 title={
                   activeTab === "orders" || activeTab === "analytics"
                     ? "Reconnect / Refresh Orders"
+                    : activeTab === "rides"
+                    ? "Refresh Bike & Toto Bookings & Drivers"
                     : "Refresh Catalog & Offers"
                 }
               >
@@ -4184,37 +5026,133 @@ function AdminDashboard() {
                         </div>
                       </div>
 
-                      <div className="col-span-2">
-                        <label className="block text-xs font-bold text-slate-400 uppercase tracking-widest mb-1">
-                          Image URL <span className="text-slate-400 font-normal lowercase">(optional direct link, Drive or Dropbox)</span>
+                      <div className="col-span-2 space-y-2.5">
+                        <label className="block text-xs font-bold text-slate-400 uppercase tracking-widest">
+                          Product Image <span className="text-slate-400 font-normal lowercase">(upload photo or paste link)</span>
                         </label>
-                        <div className="flex gap-3">
-                          <input
-                            type="text"
-                            placeholder="Direct image link, Google Drive, or Dropbox (optional)"
-                            value={productForm.image}
-                            onChange={(e) =>
-                              setProductForm({ ...productForm, image: e.target.value })
-                            }
-                            className="flex-1 px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 outline-none text-sm"
-                          />
-                          {productForm.image && (
-                            <div className="w-12 h-12 rounded-lg overflow-hidden border border-slate-200 shrink-0 bg-slate-100">
-                              <img
-                                src={formatImageUrl(productForm.image)}
-                                alt="Preview"
-                                loading="lazy"
-                                decoding="async"
-                                className="w-full h-full object-cover"
-                                referrerPolicy="no-referrer"
-                                onError={handleImgError}
-                              />
+
+                        {/* Drag & Drop / File Upload Zone */}
+                        <input
+                          ref={modalImageInputRef}
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp,image/gif"
+                          className="hidden"
+                          onChange={(e) => handleModalProductImageSelect(e.target.files?.[0])}
+                        />
+                        <div
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            setIsDraggingProductImage(true);
+                          }}
+                          onDragLeave={() => setIsDraggingProductImage(false)}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            setIsDraggingProductImage(false);
+                            handleModalProductImageSelect(e.dataTransfer.files?.[0]);
+                          }}
+                          className={`rounded-2xl border-2 border-dashed p-3.5 transition-all ${
+                            isDraggingProductImage
+                              ? "border-emerald-500 bg-emerald-50"
+                              : "border-slate-200 bg-slate-50/70 hover:border-emerald-300"
+                          }`}
+                        >
+                          {productForm.image ? (
+                            <div className="flex items-center gap-3.5">
+                              <div className="w-20 h-20 rounded-xl overflow-hidden border border-slate-200 shrink-0 bg-white flex items-center justify-center">
+                                <img
+                                  src={formatImageUrl(productForm.image)}
+                                  alt="Product Preview"
+                                  decoding="async"
+                                  className="w-full h-full object-contain"
+                                  referrerPolicy="no-referrer"
+                                  onError={handleImgError}
+                                />
+                              </div>
+                              <div className="flex-1 min-w-0 space-y-2">
+                                <div className="text-xs">
+                                  <p className="font-bold text-slate-800 truncate">
+                                    {uploadedImageMeta
+                                      ? "Uploaded photo ready"
+                                      : productForm.image.startsWith("data:image/")
+                                      ? "Uploaded product photo"
+                                      : "Image link attached"}
+                                  </p>
+                                  {uploadedImageMeta && (
+                                    <p className="text-[11px] text-emerald-700 font-semibold">
+                                      Compressed: {formatBytesCompact(uploadedImageMeta.sizeBytes)} · {uploadedImageMeta.width}×{uploadedImageMeta.height}px
+                                    </p>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <button
+                                    type="button"
+                                    disabled={isProcessingProductImage}
+                                    onClick={() => modalImageInputRef.current?.click()}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors cursor-pointer disabled:opacity-60"
+                                  >
+                                    {isProcessingProductImage ? (
+                                      <Loader2 size={13} className="animate-spin" />
+                                    ) : (
+                                      <Upload size={13} />
+                                    )}
+                                    <span>{isProcessingProductImage ? "Processing..." : "Change Photo"}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setProductForm({ ...productForm, image: "" });
+                                      setUploadedImageMeta(null);
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-red-50 text-red-600 border border-slate-200 hover:border-red-200 text-xs font-bold transition-colors cursor-pointer"
+                                  >
+                                    <X size={13} />
+                                    <span>Remove</span>
+                                  </button>
+                                </div>
+                              </div>
                             </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isProcessingProductImage}
+                              onClick={() => modalImageInputRef.current?.click()}
+                              className="w-full flex flex-col items-center justify-center py-3 text-center cursor-pointer disabled:opacity-60"
+                            >
+                              <div className="w-10 h-10 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center mb-2">
+                                {isProcessingProductImage ? (
+                                  <Loader2 size={20} className="animate-spin" />
+                                ) : (
+                                  <ImagePlus size={20} />
+                                )}
+                              </div>
+                              <p className="text-xs font-bold text-slate-800">
+                                {isProcessingProductImage
+                                  ? "Compressing image..."
+                                  : "Click to upload product image or drag & drop"}
+                              </p>
+                              <p className="text-[11px] text-slate-400 mt-0.5">
+                                JPG, PNG, WebP or GIF (max 10 MB · auto-compressed for fast loading)
+                              </p>
+                            </button>
                           )}
                         </div>
-                        <p className="mt-1 text-[10px] text-slate-400">
-                          Links from Google Drive & Dropbox will be automatically converted to direct images. A quality placeholder is used if left blank.
-                        </p>
+
+                        {/* Optional Image URL Fallback */}
+                        <div>
+                          <input
+                            type="text"
+                            placeholder="Or paste Image URL (Google Drive, Dropbox, or direct link)"
+                            value={productForm.image.startsWith("data:image/") ? "" : productForm.image}
+                            onChange={(e) => {
+                              setUploadedImageMeta(null);
+                              setProductForm({ ...productForm, image: e.target.value });
+                            }}
+                            className="w-full px-4 py-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 outline-none text-xs sm:text-sm"
+                          />
+                          <p className="mt-1 text-[10px] text-slate-400">
+                            Upload directly from phone/computer, or paste a Google Drive / Dropbox link.
+                          </p>
+                        </div>
                       </div>
 
                       <div className="col-span-2">
@@ -5022,7 +5960,12 @@ function AdminDashboard() {
                               const price = pricing.hasActiveOffer ? pricing.finalPrice : pricing.originalPrice;
                               return acc + price * (Number(qty) || 0);
                             }, 0);
-                            const delivery = subtotal === 0 ? 0 : subtotal >= 199 ? 0 : 25;
+                            const delivery =
+                              subtotal === 0
+                                ? 0
+                                : freeDeliveryAbove > 0 && subtotal >= freeDeliveryAbove
+                                ? 0
+                                : deliveryCharge;
                             const total = subtotal + delivery;
 
                             return (
@@ -5033,7 +5976,7 @@ function AdminDashboard() {
                                 </div>
                                 <div className="flex justify-between text-slate-500">
                                   <span>Delivery:</span>
-                                  <span>{subtotal === 0 ? "₹0" : delivery === 0 ? "FREE" : "₹25"}</span>
+                                  <span>{subtotal === 0 ? "₹0" : delivery === 0 ? "FREE" : `₹${delivery}`}</span>
                                 </div>
                                 <div className="flex justify-between font-black text-slate-900 pt-1 border-t border-slate-200 text-sm">
                                   <span>Order Total:</span>
@@ -5367,6 +6310,32 @@ function AdminDashboard() {
 
                     <button
                       onClick={() => {
+                        setActiveTab("rides");
+                        setShowMobileDrawer(false);
+                      }}
+                      className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-bold text-xs transition-all cursor-pointer ${
+                        activeTab === "rides"
+                          ? "bg-emerald-600 text-white shadow-md shadow-emerald-600/20"
+                          : "text-slate-700 hover:bg-slate-100"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <Bike size={18} />
+                        <span>Bike & Toto Rides</span>
+                      </div>
+                      {pendingRidesCount > 0 ? (
+                        <span className="text-[9px] font-black px-1.5 py-0.5 rounded-full bg-amber-500 text-white animate-pulse">
+                          {pendingRidesCount} NEW
+                        </span>
+                      ) : drivers.length > 0 ? (
+                        <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full ${activeTab === "rides" ? "bg-white/20 text-white" : "bg-slate-100 text-slate-600"}`}>
+                          {drivers.length}
+                        </span>
+                      ) : null}
+                    </button>
+
+                    <button
+                      onClick={() => {
                         setActiveTab("analytics");
                         setShowMobileDrawer(false);
                       }}
@@ -5397,6 +6366,22 @@ function AdminDashboard() {
                         <Send size={18} />
                         <span>Push Notifications</span>
                       </div>
+                    </button>
+
+                    <button
+                      onClick={() => {
+                        setShowMobileDrawer(false);
+                        openDeliveryChargeModal();
+                      }}
+                      className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-bold text-xs transition-all cursor-pointer text-slate-700 hover:bg-slate-100"
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <Truck size={18} className="text-emerald-600" />
+                        <span>Delivery Charge</span>
+                      </div>
+                      <span className="text-[10px] font-black px-2 py-0.5 rounded-full uppercase bg-emerald-100 text-emerald-800">
+                        {deliveryCharge === 0 ? "FREE" : `₹${deliveryCharge}`}
+                      </span>
                     </button>
 
                     <button
@@ -6241,6 +7226,187 @@ function AdminDashboard() {
             )}
           </AnimatePresence>
 
+          {/* Delivery Charge Settings Modal */}
+          <AnimatePresence>
+            {showDeliveryChargeModal && (
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                className="fixed inset-0 z-[200] flex items-center justify-center p-3 sm:p-4 bg-black/50 backdrop-blur-sm"
+              >
+                <div className="bg-white rounded-3xl shadow-2xl max-w-md w-full p-6 sm:p-7 relative max-h-[92vh] overflow-y-auto border border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setShowDeliveryChargeModal(false)}
+                    className="absolute top-4 right-4 p-2 hover:bg-slate-100 rounded-full transition-colors cursor-pointer text-slate-400 hover:text-slate-600"
+                  >
+                    <X size={20} />
+                  </button>
+
+                  <div className="flex items-center gap-3 mb-5 pb-4 border-b border-slate-100">
+                    <div className="w-12 h-12 bg-emerald-100 rounded-2xl flex items-center justify-center text-emerald-700 shadow-sm shrink-0">
+                      <Truck size={24} />
+                    </div>
+                    <div>
+                      <h3 className="text-xl font-black text-slate-900 tracking-tight leading-tight">
+                        Delivery Charge
+                      </h3>
+                      <p className="text-xs text-slate-500">
+                        Update store delivery fee anytime
+                      </p>
+                    </div>
+                  </div>
+
+                  <form onSubmit={handleSaveDeliveryCharge} className="space-y-4">
+                    {/* Live Summary */}
+                    <div className="bg-emerald-50/70 border border-emerald-200/80 rounded-2xl p-3.5 flex items-center justify-between">
+                      <div>
+                        <span className="text-[10px] font-black uppercase tracking-wider text-emerald-700 block">
+                          Current Store Setting
+                        </span>
+                        <span className="text-sm font-black text-slate-900">
+                          {deliveryCharge === 0 ? "Free Delivery (₹0)" : `₹${deliveryCharge} Delivery Fee`}
+                        </span>
+                        <span className="text-[11px] text-slate-600 block">
+                          {deliveryCharge === 0
+                            ? "All orders get free delivery"
+                            : freeDeliveryAbove > 0
+                            ? `Free delivery on orders ₹${freeDeliveryAbove}+`
+                            : "Applies to all order amounts"}
+                        </span>
+                      </div>
+                      <span className="text-lg font-black text-emerald-700 bg-white px-3 py-1.5 rounded-xl border border-emerald-200 shadow-2xs">
+                        {deliveryCharge === 0 ? "FREE" : `₹${deliveryCharge}`}
+                      </span>
+                    </div>
+
+                    {/* Delivery Charge Amount Input */}
+                    <div>
+                      <label className="block text-xs font-bold text-slate-500 uppercase tracking-widest mb-1.5">
+                        Delivery Charge Amount (₹)
+                      </label>
+                      <div className="relative">
+                        <span className="absolute left-3.5 top-1/2 -translate-y-1/2 font-black text-slate-400 text-base">
+                          ₹
+                        </span>
+                        <input
+                          type="number"
+                          min="0"
+                          max="5000"
+                          step="1"
+                          required
+                          placeholder="e.g. 25"
+                          value={deliveryChargeInput}
+                          onChange={(e) => setDeliveryChargeInput(e.target.value)}
+                          className="w-full pl-9 pr-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none font-bold text-slate-900 text-base"
+                        />
+                      </div>
+
+                      {/* Quick Presets */}
+                      <div className="flex flex-wrap gap-1.5 mt-2.5">
+                        {[0, 10, 15, 20, 25, 30, 40, 50].map((preset) => {
+                          const isSelected = Number(deliveryChargeInput) === preset && deliveryChargeInput.trim() !== "";
+                          return (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => setDeliveryChargeInput(String(preset))}
+                              className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition-all cursor-pointer ${
+                                isSelected
+                                  ? "bg-emerald-600 text-white border-emerald-600 shadow-xs"
+                                  : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
+                              }`}
+                            >
+                              {preset === 0 ? "FREE (₹0)" : `₹${preset}`}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Optional Free Delivery Threshold */}
+                    <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200/80 space-y-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <span className="text-xs font-black text-slate-800 block">
+                            Free Delivery Above Minimum Order
+                          </span>
+                          <span className="text-[11px] text-slate-500">
+                            {freeDeliveryEnabled
+                              ? "Waive delivery charge for larger carts"
+                              : "Disabled — delivery charge applies to all orders"}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setFreeDeliveryEnabled((prev) => !prev)}
+                          className={`w-12 h-7 flex items-center rounded-full p-1 cursor-pointer transition-colors shrink-0 ${
+                            freeDeliveryEnabled ? "bg-emerald-600 justify-end" : "bg-slate-300 justify-start"
+                          }`}
+                          aria-label="Toggle free delivery threshold"
+                        >
+                          <div className="bg-white w-5 h-5 rounded-full shadow-sm transition-transform" />
+                        </button>
+                      </div>
+
+                      {freeDeliveryEnabled && (
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                            Minimum Order for Free Delivery (₹)
+                          </label>
+                          <div className="relative">
+                            <span className="absolute left-3 top-1/2 -translate-y-1/2 font-bold text-slate-400 text-sm">
+                              ₹
+                            </span>
+                            <input
+                              type="number"
+                              min="1"
+                              max="100000"
+                              step="1"
+                              placeholder="e.g. 199"
+                              value={freeDeliveryAboveInput}
+                              onChange={(e) => setFreeDeliveryAboveInput(e.target.value)}
+                              className="w-full pl-8 pr-3 py-2 rounded-xl border border-slate-200 bg-white focus:ring-2 focus:ring-emerald-500 outline-none font-bold text-slate-900 text-sm"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex gap-2.5 pt-1">
+                      <button
+                        type="button"
+                        disabled={isUpdatingDeliveryCharge}
+                        onClick={() => setShowDeliveryChargeModal(false)}
+                        className="flex-1 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl transition-all cursor-pointer text-sm"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={isUpdatingDeliveryCharge}
+                        className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-700 active:scale-[0.98] disabled:opacity-50 text-white font-bold rounded-xl transition-all shadow-lg shadow-emerald-600/20 flex items-center justify-center gap-2 cursor-pointer text-sm"
+                      >
+                        {isUpdatingDeliveryCharge ? (
+                          <>
+                            <RefreshCcw size={16} className="animate-spin" />
+                            <span>Saving...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Save size={16} />
+                            <span>Save Charge</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
           {/* Loading Indicator */}
           {loading ? (
             <div className="flex items-center justify-center h-64">
@@ -6253,10 +7419,21 @@ function AdminDashboard() {
 
               {/* Order Status Filters & Actions */}
               <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs p-4 sm:p-5 space-y-4">
-                <div className="pb-3 border-b border-slate-100">
+                <div className="pb-3 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
                   <h3 className="font-extrabold text-slate-900 text-base sm:text-lg tracking-tight">
                     Recent Activity Orders
                   </h3>
+                  <button
+                    type="button"
+                    onClick={openDeliveryChargeModal}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-bold transition-all cursor-pointer active:scale-95"
+                  >
+                    <Truck size={14} className="text-emerald-600 shrink-0" />
+                    <span>
+                      Delivery Charge: {deliveryCharge === 0 ? "FREE" : `₹${deliveryCharge}`}
+                    </span>
+                    <Pen size={11} className="text-emerald-600/80 ml-0.5 shrink-0" />
+                  </button>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5 overflow-x-auto pb-0.5 sm:pb-0">
@@ -6441,16 +7618,6 @@ function AdminDashboard() {
 
                             {/* Card Header Quick Actions */}
                             <div className="flex items-center gap-1.5 flex-wrap shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => setSelectedOrderForItems(order)}
-                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200/80 rounded-lg transition-colors cursor-pointer text-xs font-semibold border border-slate-200/80"
-                                title="View full itemized order details"
-                              >
-                                <Eye size={13} className="shrink-0" />
-                                <span>View Items</span>
-                              </button>
-
                               <button
                                 type="button"
                                 onClick={() => setSelectedOrderForInvoice(order)}
@@ -7271,6 +8438,32 @@ function AdminDashboard() {
                 onNavigateToOrders={() => setActiveTab("orders")}
               />
             </Suspense>
+          ) : activeTab === "rides" ? (
+            <Suspense
+              fallback={
+                <div className="flex items-center justify-center h-64">
+                  <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-emerald-500" />
+                </div>
+              }
+            >
+              <RideManagementView
+                drivers={drivers}
+                bookings={rideBookings}
+                fareSettings={rideFareSettings}
+                isLoading={isLoadingRides}
+                syncError={rideSyncError}
+                searchQuery={searchQuery}
+                onRefresh={handleRefreshRides}
+                onCreateDriver={handleCreateDriver}
+                onUpdateDriver={handleUpdateDriver}
+                onToggleDriverAvailability={handleToggleDriverAvailability}
+                onDeleteDriver={handleDeleteDriver}
+                onSaveFareSettings={handleSaveRideFare}
+                onAssignDriver={handleAssignDriverToBooking}
+                onUpdateBookingStatus={handleUpdateRideBookingStatus}
+                onDeleteBooking={handleDeleteRideBooking}
+              />
+            </Suspense>
           ) : activeTab === "notifications" ? (
             <Suspense
               fallback={
@@ -7353,9 +8546,24 @@ function AdminDashboard() {
                   )}
                 </div>
               ) : (
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3.5 sm:gap-5">
+                <>
+                  <input
+                    ref={cardImageInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    className="hidden"
+                    onChange={(e) =>
+                      handleQuickCardImageUpload(
+                        cardImageTargetRef.current,
+                        e.target.files?.[0]
+                      )
+                    }
+                  />
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3.5 sm:gap-5">
                   {filteredProducts.map((prod) => {
                     const pricing = getProductPricing(prod);
+                    const isUploadingThisImg = uploadingProductId === prod.id;
+                    const hasProductImage = Boolean(prod.imageUrl || prod.image);
 
                     return (
                       <div
@@ -7370,7 +8578,7 @@ function AdminDashboard() {
                       >
                         {/* Product Image: Medium Size with lazy-loading & async decoding */}
                         <div className="relative h-40 sm:h-44 w-full bg-slate-50 flex items-center justify-center p-2.5 overflow-hidden border-b border-slate-100 shrink-0">
-                          {prod.imageUrl || prod.image ? (
+                          {hasProductImage ? (
                             <img
                               src={formatImageUrl(prod.imageUrl || prod.image || "")}
                               alt={prod.name}
@@ -7386,7 +8594,14 @@ function AdminDashboard() {
                             </div>
                           )}
 
-                          {!prod.isAvailable && (
+                          {isUploadingThisImg && (
+                            <div className="absolute inset-0 bg-white/80 backdrop-blur-[2px] flex flex-col items-center justify-center gap-1 z-20">
+                              <Loader2 size={22} className="animate-spin text-emerald-600" />
+                              <span className="text-[10px] font-bold text-emerald-800">Uploading...</span>
+                            </div>
+                          )}
+
+                          {!prod.isAvailable && !isUploadingThisImg && (
                             <div className="absolute inset-0 bg-slate-900/40 flex items-center justify-center backdrop-blur-[2px]">
                               <span className="bg-white text-slate-900 px-3 py-1 rounded-full font-black text-[11px] uppercase tracking-wider shadow-lg">
                                 Unavailable
@@ -7424,6 +8639,23 @@ function AdminDashboard() {
                               </span>
                             )}
                           </div>
+
+                          {/* Quick Upload / Change Image Button */}
+                          <button
+                            type="button"
+                            disabled={isUploadingThisImg}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              cardImageTargetRef.current = prod;
+                              cardImageInputRef.current?.click();
+                            }}
+                            className="absolute bottom-2 right-2 z-10 inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/95 hover:bg-emerald-600 text-slate-700 hover:text-white border border-slate-200 hover:border-emerald-600 shadow-sm text-[10px] font-bold transition-all cursor-pointer disabled:opacity-60"
+                            title={hasProductImage ? "Change Product Image" : "Upload Product Image"}
+                            aria-label={hasProductImage ? `Change image for ${prod.name}` : `Upload image for ${prod.name}`}
+                          >
+                            <Camera size={12} className="shrink-0" />
+                            <span>{hasProductImage ? "Change" : "Upload"}</span>
+                          </button>
                         </div>
 
                         <div className="p-4 sm:p-4.5 flex-1 flex flex-col">
@@ -7554,6 +8786,7 @@ function AdminDashboard() {
                     );
                   })}
                 </div>
+                </>
               )}
             </div>
           )}
@@ -7674,6 +8907,28 @@ function AdminDashboard() {
             )}
           </div>
           <span className="text-[10px] mt-1">Offers</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab("rides")}
+          className={`flex flex-col items-center justify-center flex-1 py-1 min-h-[48px] transition-all cursor-pointer relative ${
+            activeTab === "rides"
+              ? "text-emerald-600 font-extrabold"
+              : "text-slate-500 hover:text-slate-800 font-medium"
+          }`}
+        >
+          <div className="relative">
+            <Bike
+              size={20}
+              className={activeTab === "rides" ? "stroke-[2.5px]" : "stroke-2"}
+            />
+            {pendingRidesCount > 0 && (
+              <span className="absolute -top-1.5 -right-2 bg-amber-500 text-white text-[9px] font-black w-4 h-4 rounded-full flex items-center justify-center animate-pulse shadow-xs">
+                {pendingRidesCount}
+              </span>
+            )}
+          </div>
+          <span className="text-[10px] mt-1">Rides</span>
         </button>
 
         <button

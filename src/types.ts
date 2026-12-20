@@ -13,6 +13,8 @@ export interface Order {
   customerAddress: string;
   village?: string;
   total: number;
+  deliveryCharge?: number;
+  deliveryFee?: number;
   status: string;
   orderStatus?: string;
   deliveryStatus?: string;
@@ -113,3 +115,70 @@ export interface AppUser {
   role?: string;
   source: "auth" | "firestore" | "both";
 }
+
+export type VehicleType = "Bike" | "Toto";
+
+export type RideBookingStatus =
+  | "pending"
+  | "accepted"
+  | "driver_on_the_way"
+  | "ride_started"
+  | "completed"
+  | "rejected"
+  | "cancelled";
+
+export interface Driver {
+  id: string;
+  name: string;
+  mobile: string;
+  vehicleType: VehicleType;
+  vehicleNumber: string;
+  perKmCharge: number;
+  isAvailable: boolean;
+  createdAt?: any;
+  updatedAt?: any;
+  updatedBy?: string;
+}
+
+export interface RideFareSettings {
+  defaultPerKmCharge: number;
+  bikePerKmCharge: number;
+  totoPerKmCharge: number;
+  minimumFare: number;
+  updatedAt?: any;
+  updatedBy?: string;
+}
+
+export interface RideBooking {
+  id: string;
+  userId?: string;
+  uid?: string;
+  customerName: string;
+  customerPhone: string;
+  pickupLocation: string;
+  dropLocation: string;
+  vehicleType: VehicleType;
+  distanceKm?: number;
+  perKmCharge: number;
+  estimatedFare?: number;
+  finalFare?: number;
+  status: RideBookingStatus;
+  driverId?: string | null;
+  driverName?: string | null;
+  driverMobile?: string | null;
+  driverVehicleType?: VehicleType | null;
+  driverVehicleNumber?: string | null;
+  notes?: string;
+  rejectionReason?: string;
+  paymentMethod?: string;
+  paymentStatus?: string;
+  createdAt?: any;
+  updatedAt?: any;
+  acceptedAt?: any;
+  driverOnTheWayAt?: any;
+  rideStartedAt?: any;
+  completedAt?: any;
+  rejectedAt?: any;
+  updatedBy?: string;
+}
+

@@ -224,6 +224,141 @@ service cloud.firestore {
       allow delete: if isAdmin() || isTokenOwner(resource.data);
     }
 
+    function isValidRideDocId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidOptionalTimestampOrString(data, key) {
+      return !(key in data) || data[key] == null || data[key] is timestamp || (data[key] is string && data[key].size() <= 64);
+    }
+
+    function isValidDriver(data) {
+      return data.keys().hasAll(['name', 'mobile', 'vehicleType', 'vehicleNumber', 'perKmCharge', 'isAvailable']) &&
+        data.keys().hasOnly([
+          'id', 'name', 'mobile', 'vehicleType', 'vehicleNumber',
+          'perKmCharge', 'isAvailable', 'createdAt', 'updatedAt', 'updatedBy'
+        ]) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 100 &&
+        data.mobile is string && data.mobile.matches('^[0-9]{10,15}$') &&
+        data.vehicleType in ['Bike', 'Toto'] &&
+        data.vehicleNumber is string && data.vehicleNumber.size() >= 4 && data.vehicleNumber.size() <= 20 &&
+        data.vehicleNumber.matches('^[A-Z0-9\\s\\-]+$') &&
+        data.perKmCharge is number && data.perKmCharge >= 0 && data.perKmCharge <= 500 &&
+        data.isAvailable is bool &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        isValidOptionalTimestampOrString(data, 'createdAt') &&
+        isValidOptionalTimestampOrString(data, 'updatedAt') &&
+        (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 160));
+    }
+
+    function isValidRideSettings(data) {
+      return data.keys().hasAll(['defaultPerKmCharge', 'bikePerKmCharge', 'totoPerKmCharge', 'minimumFare']) &&
+        data.keys().hasOnly([
+          'defaultPerKmCharge', 'bikePerKmCharge', 'totoPerKmCharge',
+          'minimumFare', 'updatedAt', 'updatedBy'
+        ]) &&
+        data.defaultPerKmCharge is number && data.defaultPerKmCharge >= 0 && data.defaultPerKmCharge <= 500 &&
+        data.bikePerKmCharge is number && data.bikePerKmCharge >= 0 && data.bikePerKmCharge <= 500 &&
+        data.totoPerKmCharge is number && data.totoPerKmCharge >= 0 && data.totoPerKmCharge <= 500 &&
+        data.minimumFare is number && data.minimumFare >= 0 && data.minimumFare <= 5000 &&
+        isValidOptionalTimestampOrString(data, 'updatedAt') &&
+        (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 160));
+    }
+
+    function isValidRideBooking(data) {
+      return data.keys().hasAll([
+        'customerName', 'customerPhone', 'pickupLocation', 'dropLocation',
+        'vehicleType', 'perKmCharge', 'status'
+      ]) &&
+        data.keys().hasOnly([
+          'id', 'userId', 'uid', 'customerName', 'customerPhone',
+          'pickupLocation', 'dropLocation', 'vehicleType', 'distanceKm',
+          'perKmCharge', 'estimatedFare', 'finalFare', 'status',
+          'driverId', 'driverName', 'driverMobile', 'driverVehicleType', 'driverVehicleNumber',
+          'notes', 'rejectionReason', 'paymentMethod', 'paymentStatus',
+          'createdAt', 'updatedAt', 'acceptedAt', 'driverOnTheWayAt',
+          'rideStartedAt', 'completedAt', 'rejectedAt', 'updatedBy'
+        ]) &&
+        data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120 &&
+        data.customerPhone is string && data.customerPhone.size() >= 10 && data.customerPhone.size() <= 15 &&
+        data.pickupLocation is string && data.pickupLocation.size() >= 1 && data.pickupLocation.size() <= 300 &&
+        data.dropLocation is string && data.dropLocation.size() >= 1 && data.dropLocation.size() <= 300 &&
+        data.vehicleType in ['Bike', 'Toto'] &&
+        data.perKmCharge is number && data.perKmCharge >= 0 && data.perKmCharge <= 500 &&
+        data.status in ['pending', 'accepted', 'driver_on_the_way', 'ride_started', 'completed', 'rejected', 'cancelled'] &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        (!('userId' in data) || (data.userId is string && data.userId.size() <= 128)) &&
+        (!('uid' in data) || (data.uid is string && data.uid.size() <= 128)) &&
+        (!('distanceKm' in data) || data.distanceKm == null || (data.distanceKm is number && data.distanceKm >= 0 && data.distanceKm <= 1000)) &&
+        (!('estimatedFare' in data) || data.estimatedFare == null || (data.estimatedFare is number && data.estimatedFare >= 0 && data.estimatedFare <= 50000)) &&
+        (!('finalFare' in data) || data.finalFare == null || (data.finalFare is number && data.finalFare >= 0 && data.finalFare <= 50000)) &&
+        (!('driverId' in data) || data.driverId == null || (data.driverId is string && data.driverId.size() <= 128)) &&
+        (!('driverName' in data) || data.driverName == null || (data.driverName is string && data.driverName.size() <= 100)) &&
+        (!('driverMobile' in data) || data.driverMobile == null || (data.driverMobile is string && data.driverMobile.size() <= 15)) &&
+        (!('driverVehicleType' in data) || data.driverVehicleType == null || data.driverVehicleType in ['Bike', 'Toto']) &&
+        (!('driverVehicleNumber' in data) || data.driverVehicleNumber == null || (data.driverVehicleNumber is string && data.driverVehicleNumber.size() <= 20)) &&
+        (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 500)) &&
+        (!('rejectionReason' in data) || data.rejectionReason == null || (data.rejectionReason is string && data.rejectionReason.size() <= 300)) &&
+        (!('paymentMethod' in data) || data.paymentMethod == null || (data.paymentMethod is string && data.paymentMethod.size() <= 64)) &&
+        (!('paymentStatus' in data) || data.paymentStatus == null || (data.paymentStatus is string && data.paymentStatus.size() <= 64)) &&
+        isValidOptionalTimestampOrString(data, 'createdAt') &&
+        isValidOptionalTimestampOrString(data, 'updatedAt') &&
+        isValidOptionalTimestampOrString(data, 'acceptedAt') &&
+        isValidOptionalTimestampOrString(data, 'driverOnTheWayAt') &&
+        isValidOptionalTimestampOrString(data, 'rideStartedAt') &&
+        isValidOptionalTimestampOrString(data, 'completedAt') &&
+        isValidOptionalTimestampOrString(data, 'rejectedAt') &&
+        (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 160));
+    }
+
+    // Ride Drivers (Public read for real-time Customer App sync, validated Admin-only write)
+    match /drivers/{driverId} {
+      allow read: if true;
+      allow create, update: if isAdmin() && isValidRideDocId(driverId) && isValidDriver(request.resource.data);
+      allow delete: if isAdmin() && isValidRideDocId(driverId);
+    }
+
+    // Ride Fare Settings (Public read for Customer App default ₹10/km rate, validated Admin-only write)
+    match /rideSettings/{settingId} {
+      allow read: if true;
+      allow create, update: if isAdmin() && isValidRideDocId(settingId) && isValidRideSettings(request.resource.data);
+      allow delete: if isAdmin() && isValidRideDocId(settingId);
+    }
+
+    // Ride Bookings (Owner read & pending create, Admin-only list/assign/accept/reject/status/delete)
+    match /rideBookings/{bookingId} {
+      allow get: if isAdmin() || (
+        isSignedIn() && (
+          resource.data.userId == request.auth.uid ||
+          resource.data.uid == request.auth.uid
+        )
+      );
+      allow list: if isAdmin() || (
+        isSignedIn() && (
+          resource.data.userId == request.auth.uid ||
+          resource.data.uid == request.auth.uid
+        )
+      );
+      allow create: if isSignedIn() && isValidRideDocId(bookingId) && isValidRideBooking(request.resource.data) && (
+        isAdmin() || (
+          request.resource.data.status == 'pending' &&
+          (!('userId' in request.resource.data) || request.resource.data.userId == request.auth.uid) &&
+          (!('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid) &&
+          (!('driverId' in request.resource.data) || request.resource.data.driverId == null)
+        )
+      );
+      allow update: if isValidRideDocId(bookingId) && isValidRideBooking(request.resource.data) && (
+        isAdmin() || (
+          isSignedIn() &&
+          (resource.data.userId == request.auth.uid || resource.data.uid == request.auth.uid) &&
+          resource.data.status in ['pending', 'accepted'] &&
+          request.resource.data.status == 'cancelled' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+        )
+      );
+      allow delete: if isAdmin() && isValidRideDocId(bookingId);
+    }
+
     // Fallback deny for all other collections
     match /{document=**} {
       allow read, write: if false;

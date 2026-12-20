@@ -9,6 +9,14 @@
           "type": "boolean",
           "description": "Whether store is open for customer orders"
         },
+        "deliveryCharge": {
+          "type": "number",
+          "description": "Delivery charge in INR applied to customer orders"
+        },
+        "freeDeliveryAbove": {
+          "type": "number",
+          "description": "Minimum subtotal in INR for free delivery (0 disables threshold)"
+        },
         "updatedAt": {
           "type": "string",
           "description": "Timestamp of last status update"
@@ -136,6 +144,79 @@
         "sentAt": { "type": "string" }
       },
       "required": ["id", "title", "message", "targetType", "successCount", "failureCount", "sentAt"]
+    },
+    "Driver": {
+      "title": "Driver",
+      "description": "Registered Bike or Toto driver managed by authorized admins and synced in real time with the Customer App",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "mobile": { "type": "string", "minLength": 10, "maxLength": 15, "pattern": "^[0-9]{10,15}$" },
+        "vehicleType": { "type": "string", "enum": ["Bike", "Toto"] },
+        "vehicleNumber": { "type": "string", "minLength": 4, "maxLength": 20, "pattern": "^[A-Z0-9\\s-]+$" },
+        "perKmCharge": { "type": "number" },
+        "isAvailable": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["name", "mobile", "vehicleType", "vehicleNumber", "perKmCharge", "isAvailable"]
+    },
+    "RideFareSetting": {
+      "title": "Ride Fare Setting",
+      "description": "Global Bike & Toto ride fare configuration (default ₹10/km) synced in real time with the Customer App",
+      "type": "object",
+      "properties": {
+        "defaultPerKmCharge": { "type": "number" },
+        "bikePerKmCharge": { "type": "number" },
+        "totoPerKmCharge": { "type": "number" },
+        "minimumFare": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["defaultPerKmCharge", "bikePerKmCharge", "totoPerKmCharge", "minimumFare"]
+    },
+    "RideBooking": {
+      "title": "Ride Booking",
+      "description": "Customer Bike or Toto ride booking request with driver assignment and live lifecycle statuses",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "customerPhone": { "type": "string", "minLength": 10, "maxLength": 15 },
+        "pickupLocation": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "dropLocation": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "vehicleType": { "type": "string", "enum": ["Bike", "Toto"] },
+        "distanceKm": { "type": "number" },
+        "perKmCharge": { "type": "number" },
+        "estimatedFare": { "type": "number" },
+        "finalFare": { "type": "number" },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "accepted", "driver_on_the_way", "ride_started", "completed", "rejected", "cancelled"]
+        },
+        "driverId": { "type": "string", "maxLength": 128 },
+        "driverName": { "type": "string", "maxLength": 100 },
+        "driverMobile": { "type": "string", "maxLength": 15 },
+        "driverVehicleType": { "type": "string", "enum": ["Bike", "Toto"] },
+        "driverVehicleNumber": { "type": "string", "maxLength": 20 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "rejectionReason": { "type": "string", "maxLength": 300 },
+        "paymentMethod": { "type": "string", "maxLength": 64 },
+        "paymentStatus": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "acceptedAt": { "type": "string", "maxLength": 64 },
+        "driverOnTheWayAt": { "type": "string", "maxLength": 64 },
+        "rideStartedAt": { "type": "string", "maxLength": 64 },
+        "completedAt": { "type": "string", "maxLength": 64 },
+        "rejectedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["customerName", "customerPhone", "pickupLocation", "dropLocation", "vehicleType", "perKmCharge", "status"]
     }
   },
   "firestore": {
@@ -166,6 +247,18 @@
     "/notification_history/{campaignId}": {
       "schema": "NotificationHistory",
       "description": "Admin-dispatched customer push notification campaign history and delivery reports"
+    },
+    "/drivers/{driverId}": {
+      "schema": "Driver",
+      "description": "Bike & Toto driver profiles with vehicle details and per-km fares synced in real time with the Customer App"
+    },
+    "/rideSettings/{settingId}": {
+      "schema": "RideFareSetting",
+      "description": "Global ride fare settings (default ₹10/km) consumed in real time by Admin and Customer Apps"
+    },
+    "/rideBookings/{bookingId}": {
+      "schema": "RideBooking",
+      "description": "Customer Bike & Toto ride booking requests with driver assignment and status tracking"
     }
   }
 }
